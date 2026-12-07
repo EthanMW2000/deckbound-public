@@ -1,0 +1,23 @@
+# Xcode / iOS
+ios/Deckbound.xcodeproj/
+ios/DerivedData/
+ios/build/
+ios/**/*.xcuserstate
+ios/fastlane/report.xml
+ios/fastlane/*.log
+ios/Gemfile.lock
+.DS_Store
+*.log
+.venv/
+
+# Python
+__pycache__/
+
+# Local server data
+server/dev.db*
+server/dev-images/
+node_modules/
+web/dist/
+server/app/static/
+*.db
+*.db-*

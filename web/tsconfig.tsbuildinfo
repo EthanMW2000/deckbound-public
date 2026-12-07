@@ -1,0 +1,1 @@
+{"root":["./src/App.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/ui.tsx","./src/pages/Activity.tsx","./src/pages/Cards.tsx","./src/pages/Collection.tsx","./src/pages/DeckEditor.tsx","./src/pages/Decks.tsx","./src/pages/Login.tsx"],"version":"5.6.3"}

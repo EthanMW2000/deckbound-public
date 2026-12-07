@@ -1,0 +1,8 @@
+ios
+**/node_modules
+web/dist
+server/.venv
+server/app/static
+**/__pycache__
+**/*.db*
+.git
