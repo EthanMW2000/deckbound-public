@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../api";
 import { useApp } from "../App";
-import type { TableMode, TableState } from "../tabletop";
-import { FORMAT_LABEL, FORMATS, GAME_LABEL, MODE_LABEL, inviteCode, playmatOption } from "../tabletop";
+import type { RulesMode, TableMode, TableState } from "../tabletop";
+import { FORMAT_LABEL, FORMATS, GAME_LABEL, MODE_LABEL, RULES_MODE_LABEL, inviteCode, playmatOption } from "../tabletop";
 import type { DeckFormat, DeckSummary, Game } from "../types";
 import { Field, Icon, Modal, Select } from "../ui";
 import { PlaymatPicker } from "./PlaymatPicker";
@@ -22,6 +22,7 @@ function CreateTable({ onClose }: { onClose: () => void }) {
   const [game, setGame] = useState<Game>(enabledGames[0]);
   const [format, setFormat] = useState<DeckFormat>(FORMATS[enabledGames[0]][0]);
   const [mode, setMode] = useState<TableMode>("any");
+  const [rulesMode, setRulesMode] = useState<RulesMode>("guided");
   const [capacity, setCapacity] = useState(2);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -32,7 +33,10 @@ function CreateTable({ onClose }: { onClose: () => void }) {
     setBusy(true);
     setError("");
     try {
-      const table = await api<TableState>("/tables", { method: "POST", body: { name: name.trim(), game, format, mode, capacity } });
+      const table = await api<TableState>("/tables", {
+        method: "POST",
+        body: { name: name.trim(), game, format, mode, rules_mode: rulesMode, capacity },
+      });
       nav(`/table/${table.id}`);
     } catch (err) {
       setError((err as Error).message);
@@ -54,9 +58,16 @@ function CreateTable({ onClose }: { onClose: () => void }) {
         <Select label="Format" value={format} onChange={(v) => setFormat(v as DeckFormat)}
           options={FORMATS[game].map((id) => ({ id, label: FORMAT_LABEL[id] }))} />
         <Select label="Seats" value={String(capacity)} onChange={(v) => setCapacity(Number(v))}
-          options={[2, 3, 4].map((n) => ({ id: String(n), label: String(n) }))} />
+          options={[
+            { id: "1", label: "1 (Solo / Goldfish)" },
+            { id: "2", label: "2" },
+            { id: "3", label: "3" },
+            { id: "4", label: "4" },
+          ]} />
         <Select label="Deck mode" value={mode} onChange={(v) => setMode(v as TableMode)}
           options={Object.entries(MODE_LABEL).map(([id, label]) => ({ id, label }))} />
+        <Select label="Play mode" value={rulesMode} onChange={(v) => setRulesMode(v as RulesMode)}
+          options={Object.entries(RULES_MODE_LABEL).map(([id, label]) => ({ id, label }))} />
       </div>
       {error && <div className="error" role="alert">{error}</div>}
       <button className="primary" disabled={busy || !name.trim()}>Create table</button>
@@ -126,7 +137,7 @@ export function TabletopLobby() {
     {listError ? <div className="error" role="alert">{listError}</div> : loading ? <p className="muted">Loading tables…</p>
       : tables.length === 0 ? <p className="muted">No tables on this page. Create one or join with an invite.</p>
       : <div className="table-list">{tables.map((table) => <Link key={table.id} className="table-list-row" to={`/table/${table.id}`}>
-        <div><strong>{table.name}</strong><small>{GAME_LABEL[table.game]} · {FORMAT_LABEL[table.format]} · {MODE_LABEL[table.mode]}</small></div>
+        <div><strong>{table.name}</strong><small>{GAME_LABEL[table.game]} · {FORMAT_LABEL[table.format]} · {MODE_LABEL[table.mode]} · {RULES_MODE_LABEL[table.rules_mode ?? "freeform"]}</small></div>
         <span className="chip">{table.seats.length}/{table.capacity} seats</span>
         <span className={`chip ${table.status === "started" ? "good" : "gold"}`}>{table.status === "started" ? "In play" : "Lobby"}</span>
       </Link>)}</div>}
@@ -152,7 +163,9 @@ export function TableWaitingRoom({ table, live, refresh }: { table: TableState; 
   const mine = table.seats.find((seat) => seat.seat === table.your_seat);
   const currentMat = playmatOption(mine?.playmat ?? table.playmat, table.game);
   const isHost = table.host_seat === table.your_seat;
-  const canStart = table.seats.length >= 2 && table.seats.every((seat) => seat.deck?.eligible);
+  const minPlayers = table.capacity === 1 ? 1 : 2;
+  const canStart = table.seats.length >= minPlayers && table.seats.every((seat) => seat.deck?.eligible);
+  const deckBattlefields = mine?.deck?.battlefields ?? [];
   const link = table.invite_code ? `${location.origin}/decks?${new URLSearchParams({ invite: table.invite_code })}` : "";
 
   const loadDecks = useCallback(async () => {
@@ -177,7 +190,10 @@ export function TableWaitingRoom({ table, live, refresh }: { table: TableState; 
     };
   }, [loadDecks]);
 
-  const change = async (suffix: "seat" | "start", body?: { seat: number } | { deck_id: string | null }) => {
+  const change = async (
+    suffix: "seat" | "start",
+    body?: { seat: number } | { deck_id: string | null } | { battlefield_id: string | null },
+  ) => {
     setBusy(true);
     setError("");
     try {
@@ -230,16 +246,28 @@ export function TableWaitingRoom({ table, live, refresh }: { table: TableState; 
           ...(mine?.deck_id && !matches.some((d) => d.id === mine.deck_id) ? [{ id: mine.deck_id, label: "Selected deck is unavailable", disabled: true }] : []),
           ...matches.map((d) => ({ id: d.id, label: `${d.name} — ${label(d)}`, disabled: !allowed(d) })),
         ]} />
+      {table.game === "riftbound" && deckBattlefields.length > 0 && <Select
+        label="Starting battlefield"
+        disabled={busy || !live}
+        value={mine?.battlefield_id ?? deckBattlefields[0].id}
+        onChange={(v) => void change("seat", { battlefield_id: v || null })}
+        options={deckBattlefields.map((bf) => ({ id: bf.id, label: bf.name }))}
+      />}
       {deckError ? <div role="alert" className="error">{deckError}</div> : !loading && matches.length === 0 && <p className="muted">No {FORMAT_LABEL[table.format]} decks in your workspace.</p>}
       <button className="ghost" disabled={busy || !live} onClick={() => { refresh(); void loadDecks(); }}>Refresh deck badges</button>
       <div className="row">
         <button type="button" disabled={busy || !live} onClick={() => setPlaymatOpen(true)}>
           Playmat: {currentMat.name}
         </button>
+        <span className="chip">{RULES_MODE_LABEL[table.rules_mode ?? "freeform"]}</span>
       </div>
       {isHost ? <>
-        <button className="primary" disabled={!canStart || busy || !live} onClick={() => void change("start")}>Start match</button>
-        {!canStart && <small className="muted">Start with at least two players and an eligible deck in every occupied seat.</small>}
+        <button className="primary" disabled={!canStart || busy || !live} onClick={() => void change("start")}>
+          {table.capacity === 1 ? "Start solo playtest" : "Start match"}
+        </button>
+        {!canStart && <small className="muted">
+          {table.capacity === 1 ? "Pick an eligible deck to start solo playtesting." : "Start with at least two players and an eligible deck in every occupied seat."}
+        </small>}
       </> : <p className="muted">The host starts the match after everyone picks an eligible deck.</p>}
       {error && <div role="alert" className="error">{error}</div>}
       {link && <div className="table-invite">

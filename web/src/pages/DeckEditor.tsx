@@ -235,6 +235,26 @@ function DeckEditorRoom({ id }: { id?: string }) {
         )}
         {deck.status === "idea" && <span className="tag blue" title="Theory decks are honor-system lists and are not collection verified">Theory deck</span>}
         {saveErr ? <span className="save-state err">Not saved: {saveErr}</span> : <span className={`save-state ${saving ? "busy" : ""}`}>{saving ? "Saving…" : "Saved"}</span>}
+        {me.capabilities.tabletop !== false && <button type="button" disabled={saving} onClick={async () => {
+          try {
+            const table = await api<{ id: string }>("/tables", {
+              method: "POST",
+              body: {
+                name: `${deck.name} · Solo`,
+                game: deck.game,
+                format: deck.format,
+                mode: "any",
+                rules_mode: "guided",
+                capacity: 1,
+              },
+            });
+            await api(`/tables/${table.id}/seat`, { method: "PUT", body: { deck_id: deck.id } });
+            await api(`/tables/${table.id}/start`, { method: "POST" });
+            nav(`/table/${table.id}`);
+          } catch (e) {
+            setSaveErr((e as Error).message);
+          }
+        }}>Playtest solo</button>}
         <ActionMenu label="Deck actions" disabled={saving} trigger={<>Deck actions<Icon name="chevron" /></>}
           actions={[{ id: "delete", label: "Delete deck…", danger: true }]} onAction={async (action) => {
             if (action !== "delete" || !confirm(`Delete ${deck.name}? Cards sleeved in it go back to the binder.`) || !beginWrite("save")) return;

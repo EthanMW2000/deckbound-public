@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api";
 import type {
-  LogEntry, TableAction, TableBattlefield, TableCard, TableCardInfo, TableSeat, TableState,
+  LogEntry, TableAction, TableBattlefield, TableCard, TableCardInfo, TableSeat, TableState, TableToken,
 } from "../tabletop";
 import {
-  MAGIC_PHASES, RIFTBOUND_PHASES, mainPile, playmatOption, zoneLabel,
+  MAGIC_PHASES, RIFTBOUND_PHASES, RULES_MODE_LABEL, mainPile, playmatOption, zoneLabel,
 } from "../tabletop";
 import { Avatar, CardBack, CardText, Domains, Icon, Modal, Select } from "../ui";
 import { PlaymatPicker } from "./PlaymatPicker";
@@ -73,18 +74,19 @@ function TableCardTile({
   onDragStartCard?: (payload: DragPayload) => void;
   onDragEndCard?: () => void;
 }) {
-  const { card, tapped, counters, revealed } = entry;
+  const { card, tapped, counters, revealed, face_down } = entry;
+  const hiddenFromViewer = Boolean(face_down && !mine);
   const counterList = Object.entries(counters);
   const canDrag = mine && live && !!onDragStartCard;
   const tapLabel = game === "riftbound" ? (tapped ? "Ready" : "Exhaust") : (tapped ? "Untap" : "Tap");
 
   return (
     <div
-      className={`tt-card ${tapped ? "is-tapped" : ""} ${selected ? "is-selected" : ""} ${compact ? "is-compact" : ""} ${card.orientation === "landscape" ? "is-wide" : ""}`}
+      className={`tt-card ${tapped ? "is-tapped" : ""} ${face_down ? "is-face-down" : ""} ${selected ? "is-selected" : ""} ${compact ? "is-compact" : ""} ${!hiddenFromViewer && card.orientation === "landscape" ? "is-wide" : ""}`}
       role="button"
       tabIndex={0}
       aria-pressed={selected}
-      aria-label={`${card.name}${tapped ? (game === "riftbound" ? ", exhausted" : ", tapped") : ""}`}
+      aria-label={`${hiddenFromViewer ? "Hidden card" : card.name}${face_down ? ", hidden face-down" : ""}${tapped ? (game === "riftbound" ? ", exhausted" : ", tapped") : ""}`}
       draggable={canDrag}
       onDragStart={(e) => {
         if (!canDrag) return;
@@ -95,7 +97,7 @@ function TableCardTile({
         onDragStartCard?.(payload);
       }}
       onDragEnd={() => onDragEndCard?.()}
-      onClick={(e) => { e.stopPropagation(); onInspect(); }}
+      onClick={(e) => { e.stopPropagation(); if (!hiddenFromViewer) onInspect(); }}
       onDoubleClick={(e) => {
         e.stopPropagation();
         if (mine && live && onTap) onTap();
@@ -103,20 +105,21 @@ function TableCardTile({
       onKeyDown={(e) => {
         if (e.key === " " || e.key === "Enter") {
           e.preventDefault();
-          onInspect();
+          if (!hiddenFromViewer) onInspect();
         } else if ((e.key === "t" || e.key === "T") && mine && live && onTap) {
           e.preventDefault();
           onTap();
         }
       }}
-      onMouseEnter={(e) => onHoverStart(e, card, entry)}
+      onMouseEnter={(e) => { if (!hiddenFromViewer) onHoverStart(e, card, entry); }}
       onMouseLeave={onHoverEnd}
     >
       <div className="tt-card-art">
-        {card.img_url
+        {!hiddenFromViewer && card.img_url
           ? <img src={card.img_url} alt={card.name} loading="lazy" draggable={false} />
           : <CardBack />}
         {tapped && <span className="tt-card-state">{game === "riftbound" ? "EXH" : "TAP"}</span>}
+        {face_down && <span className="tt-card-hidden">Hidden</span>}
         {revealed && <span className="tt-card-revealed">Shown</span>}
         {counterList.length > 0 && (
           <span className="tt-card-counters">
@@ -253,6 +256,16 @@ export function TableBoard({
   const [playmatOpen, setPlaymatOpen] = useState(false);
   const [stackOpen, setStackOpen] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [tokenOpen, setTokenOpen] = useState(false);
+  const [catalogTokens, setCatalogTokens] = useState<TableToken[]>([]);
+  const [tokensLoaded, setTokensLoaded] = useState(false);
+  const [tokenSearch, setTokenSearch] = useState("");
+  const [tokenDest, setTokenDest] = useState<string>(table.game === "magic" ? "battlefield" : "board");
+  const [tokenCount, setTokenCount] = useState(1);
+  const [customTokenName, setCustomTokenName] = useState(table.game === "magic" ? "1/1 Soldier" : "Recruit");
+  const [customTokenMight, setCustomTokenMight] = useState("1");
+  const [customTokenText, setCustomTokenText] = useState("");
   const [pileModal, setPileModal] = useState<{ seat: TableSeat; zone: string } | null>(null);
   const [mulliganOpen, setMulliganOpen] = useState(false);
   const [mulliganCount, setMulliganCount] = useState(table.game === "magic" ? 7 : 4);
@@ -263,6 +276,13 @@ export function TableBoard({
   const [dimArtwork, setDimArtwork] = useState<boolean>(() => {
     try { return localStorage.getItem("deckbound.playmat.dim") === "1"; } catch { return false; }
   });
+
+  useEffect(() => {
+    if (!tokenOpen || tokensLoaded) return;
+    api<TableToken[]>(`/tables/${table.id}/tokens`)
+      .then((list) => { setCatalogTokens(list); setTokensLoaded(true); })
+      .catch(() => { setTokensLoaded(true); });
+  }, [tokenOpen, tokensLoaded, table.id]);
 
   // Auto-open Stack/Chain drawer when items appear
   const prevStackLen = useRef(stack.length);
@@ -706,6 +726,19 @@ export function TableBoard({
                   {turn.showdown ? "Showdown active" : "Showdown"}
                 </button>
               )}
+              {isMyTurn && (
+                <button
+                  type="button"
+                  className="tt-phase-btn tt-start-turn-btn"
+                  disabled={!live}
+                  title={table.game === "riftbound"
+                    ? "Awaken (ready all), score held battlefields, channel 2 runes, draw 1 card, and advance to Main"
+                    : "Untap all permanents, draw 1 card, and advance to Main 1"}
+                  onClick={() => act({ type: "auto_start_turn" })}
+                >
+                  {table.game === "riftbound" ? "Start turn" : "Untap & draw"}
+                </button>
+              )}
               <button
                 type="button"
                 className="primary tt-pass-turn"
@@ -715,6 +748,24 @@ export function TableBoard({
                 Pass turn
               </button>
             </>
+          )}
+          {table.host_seat === table.your_seat ? (
+            <button
+              type="button"
+              className={`tt-mode-pill ${table.rules_mode === "guided" ? "is-guided" : ""}`}
+              disabled={!live}
+              title="Click to toggle Guided (Strict) vs Freeform (Sandbox) mode"
+              onClick={() => act({
+                type: "set_rules_mode",
+                rules_mode: table.rules_mode === "guided" ? "freeform" : "guided",
+              })}
+            >
+              {table.rules_mode === "guided" ? "Guided" : "Freeform"}
+            </button>
+          ) : (
+            <span className={`chip ${table.rules_mode === "guided" ? "gold" : ""}`}>
+              {RULES_MODE_LABEL[table.rules_mode ?? "freeform"]}
+            </span>
           )}
         </div>
 
@@ -746,7 +797,9 @@ export function TableBoard({
               <span className="tt-stack-count">{stack.length}</span>
             </button>
           </div>
+          <button type="button" disabled={!live} onClick={() => setTokenOpen(true)}>+ Token</button>
           <button type="button" onClick={() => setPlaymatOpen(true)}>Playmat</button>
+          <button type="button" onClick={() => setRulesOpen(true)}>Rules</button>
           <button type="button" onClick={() => setLogOpen((v) => !v)}>Activity ({log.length})</button>
         </div>
       </div>
@@ -777,9 +830,13 @@ export function TableBoard({
                     <div
                       key={bf.id}
                       className={`tt-bf-location ${bf.contested ? "is-contested" : ""} ${dragging ? "is-drop-ready" : ""} ${dropZone === zoneId ? "is-drop-over" : ""}`}
-                      style={bf.card?.img_url ? { "--bf-art": `url(${bf.card.img_url})` } as React.CSSProperties : undefined}
                       {...dropProps(zoneId, zoneId)}
                     >
+                      {bf.card?.img_url && (
+                        <div className="tt-bf-bg" aria-hidden="true">
+                          <img src={bf.card.img_url} alt="" draggable={false} />
+                        </div>
+                      )}
                       <div
                         className="tt-bf-info"
                         onMouseEnter={(e) => bf.card && handleHoverStart(e, bf.card)}
@@ -795,6 +852,20 @@ export function TableBoard({
                           <span className={`chip ${isMineCtrl ? "good" : ""}`}>
                             {ctrlSeat ? (isMineCtrl ? "You control" : `${ctrlSeat.display_name} controls`) : "Unclaimed"}
                           </span>
+                          {!isMineCtrl && myUnits.length > 0 && (
+                            <button
+                              type="button"
+                              className="tt-mini-btn tt-conquer-btn"
+                              disabled={!live}
+                              title="Claim this battlefield and score +1 Victory Point"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                act({ type: "conquer_battlefield", battlefield_id: bf.id, score: true });
+                              }}
+                            >
+                              Conquer +1
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="tt-mini-btn"
@@ -899,18 +970,39 @@ export function TableBoard({
                   </div>
                 </div>
                 <div className="tt-self-controls">
-                  <div className="tt-life-control" aria-label={table.game === "riftbound" ? "Victory points" : "Life total"}>
-                    <small>{table.game === "riftbound" ? "Points" : "Life"}</small>
-                    <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 1 })}>−1</button>
-                    <b>{own.life ?? 0}</b>
-                    <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 1 })}>+1</button>
-                    {table.game === "magic" && (
-                      <>
-                        <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 5 })}>−5</button>
-                        <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 5 })}>+5</button>
-                      </>
-                    )}
-                  </div>
+                  {table.game === "riftbound" ? (
+                    <div className="tt-points-rail" aria-label="Victory points (first to 8)">
+                      <small>Points</small>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: Math.max(0, (own.life ?? 0) - 1) })}>−</button>
+                      <div className="tt-points-pips" role="group" aria-label="Points 1 to 8">
+                        {[1, 2, 3, 4, 5, 6, 7, 8].map((pt) => {
+                          const scored = (own.life ?? 0) >= pt;
+                          return (
+                            <button
+                              key={pt}
+                              type="button"
+                              disabled={!live}
+                              className={`tt-point-pip ${scored ? "is-scored" : ""} ${pt === 8 ? "is-win" : ""}`}
+                              title={`Set points to ${pt}`}
+                              onClick={() => act({ type: "life", value: (own.life ?? 0) === pt ? pt - 1 : pt })}
+                            >
+                              {pt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 1 })}>+</button>
+                    </div>
+                  ) : (
+                    <div className="tt-life-control" aria-label="Life total">
+                      <small>Life</small>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 1 })}>−1</button>
+                      <b>{own.life ?? 0}</b>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 1 })}>+1</button>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 5 })}>−5</button>
+                      <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 5 })}>+5</button>
+                    </div>
+                  )}
                   <button type="button" disabled={!live} onClick={untapAll}>
                     {table.game === "riftbound" ? "Ready all" : "Untap all"}
                   </button>
@@ -1484,6 +1576,53 @@ export function TableBoard({
                             {liveInspected.entry.revealed ? "Hide" : "Reveal"}
                           </button>
                         )}
+                        {(liveInspected.zone === "board" || liveInspected.zone === "battlefield" || liveInspected.zone.startsWith("bf:")) && (
+                          <button
+                            type="button"
+                            disabled={!live}
+                            onClick={() => act({
+                              type: "flip",
+                              zone: liveInspected.zone!,
+                              card_id: liveInspected.entry!.instance_id,
+                              face_down: !liveInspected.entry!.face_down,
+                            })}
+                          >
+                            {liveInspected.entry.face_down ? "Flip face-up (Reveal)" : "Hide face-down"}
+                          </button>
+                        )}
+                        {table.game === "riftbound" && ((liveInspected.card.energy ?? 0) > 0 || (liveInspected.card.power ?? 0) > 0) && (
+                          <button
+                            type="button"
+                            disabled={!live}
+                            title="Automatically exhaust runes for Energy and recycle matching runes for Power"
+                            onClick={() => act({
+                              type: "auto_pay_runes",
+                              energy: liveInspected.card.energy ?? 0,
+                              power: liveInspected.card.power ?? 0,
+                              domain: liveInspected.card.domains?.[0],
+                              label: liveInspected.card.name,
+                            })}
+                          >
+                            Auto-pay ({liveInspected.card.energy ?? 0}E{liveInspected.card.power ? ` / ${liveInspected.card.power}P` : ""})
+                          </button>
+                        )}
+                        {liveInspected.entry.is_token && (
+                          <button
+                            type="button"
+                            className="danger"
+                            disabled={!live}
+                            onClick={() => {
+                              act({
+                                type: "remove_token",
+                                zone: liveInspected.zone!,
+                                card_id: liveInspected.entry!.instance_id,
+                              });
+                              setInspected(null);
+                            }}
+                          >
+                            Remove token
+                          </button>
+                        )}
                       </div>
 
                       <div className="tt-inspector-move">
@@ -1506,6 +1645,23 @@ export function TableBoard({
                         >
                           Move
                         </button>
+                        {(moveDest === "board" || moveDest === "battlefield" || moveDest.startsWith("bf:")) && (
+                          <button
+                            type="button"
+                            disabled={!live}
+                            title="Place face-down so opponents only see a card back until you flip it face-up"
+                            onClick={() => act({
+                              type: "move",
+                              from_zone: liveInspected.zone!,
+                              to_zone: moveDest,
+                              card_id: liveInspected.entry!.instance_id,
+                              position: "bottom",
+                              face_down: true,
+                            })}
+                          >
+                            Play hidden
+                          </button>
+                        )}
                       </div>
 
                       <form
@@ -1676,6 +1832,188 @@ export function TableBoard({
                 <li key={version}><span className="num">#{version}</span><span>{detail}</span></li>
               ))}
             </ol>
+          </div>
+        </Modal>
+      )}
+
+      {/* Spawn Token Modal */}
+      {tokenOpen && (
+        <Modal onClose={() => setTokenOpen(false)} label="Spawn token">
+          <div className="tt-token-modal">
+            <h2>Spawn token</h2>
+            <div className="tt-token-dest-row">
+              <Select
+                label="Destination"
+                value={tokenDest}
+                onChange={setTokenDest}
+                options={table.game === "riftbound"
+                  ? [
+                    { id: "board", label: "Base" },
+                    ...battlefields.map((bf) => ({ id: `bf:${bf.id}`, label: bf.name })),
+                  ]
+                  : [{ id: "battlefield", label: "Battlefield" }]}
+              />
+              <label className="tt-token-qty">
+                <span>Count</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={10}
+                  value={tokenCount}
+                  onChange={(e) => setTokenCount(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                />
+              </label>
+            </div>
+
+            {catalogTokens.length > 0 && (
+              <section className="tt-token-catalog">
+                <div className="tt-token-catalog-head">
+                  <h3>Catalog tokens</h3>
+                  <input
+                    placeholder="Filter tokens…"
+                    value={tokenSearch}
+                    onChange={(e) => setTokenSearch(e.target.value)}
+                  />
+                </div>
+                <div className="tt-token-grid">
+                  {catalogTokens
+                    .filter((t) => !tokenSearch.trim() || t.name.toLowerCase().includes(tokenSearch.trim().toLowerCase()))
+                    .map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        className="tt-token-card-btn"
+                        disabled={!live}
+                        onClick={() => {
+                          act({ type: "spawn_token", to_zone: tokenDest, card_id: t.id, count: tokenCount });
+                          setTokenOpen(false);
+                        }}
+                      >
+                        <span className="tt-token-art">
+                          {t.img_url ? <img src={t.img_url} alt={t.name} /> : <CardBack />}
+                        </span>
+                        <strong>{t.name}</strong>
+                        {t.might != null && <small>Might {t.might}</small>}
+                      </button>
+                    ))}
+                </div>
+              </section>
+            )}
+
+            <form
+              className="tt-token-custom"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!customTokenName.trim() || !live) return;
+                const parsedMight = customTokenMight.trim() === "" ? undefined : Number(customTokenMight);
+                act({
+                  type: "spawn_token",
+                  to_zone: tokenDest,
+                  name: customTokenName.trim(),
+                  might: Number.isFinite(parsedMight) ? parsedMight : undefined,
+                  text: customTokenText.trim() || undefined,
+                  count: tokenCount,
+                });
+                setTokenOpen(false);
+              }}
+            >
+              <h3>Custom token</h3>
+              <div className="tt-token-custom-fields">
+                <input
+                  required
+                  maxLength={60}
+                  placeholder="Token name (e.g. Recruit, Treasure, 1/1 Soldier)"
+                  value={customTokenName}
+                  onChange={(e) => setCustomTokenName(e.target.value)}
+                />
+                {table.game === "riftbound" && (
+                  <input
+                    type="number"
+                    min={0}
+                    max={99}
+                    placeholder="Might"
+                    value={customTokenMight}
+                    onChange={(e) => setCustomTokenMight(e.target.value)}
+                  />
+                )}
+                <input
+                  maxLength={200}
+                  placeholder="Optional rules text"
+                  value={customTokenText}
+                  onChange={(e) => setCustomTokenText(e.target.value)}
+                />
+                <button type="submit" className="primary" disabled={!live || !customTokenName.trim()}>
+                  Spawn {tokenCount}×
+                </button>
+              </div>
+            </form>
+          </div>
+        </Modal>
+      )}
+
+      {/* Quick Rules Manual Modal */}
+      {rulesOpen && (
+        <Modal onClose={() => setRulesOpen(false)} label={`${table.game === "riftbound" ? "Riftbound" : "Magic"} quick rules`}>
+          <div className="tt-rules-manual">
+            <h2>{table.game === "riftbound" ? "Riftbound" : "Magic: The Gathering"} Quick Manual</h2>
+            {table.game === "riftbound" ? (
+              <>
+                <section>
+                  <h3>Turn order</h3>
+                  <ol>
+                    <li><strong>Awaken</strong>: Ready all your exhausted units, gear, and runes (use <strong>Ready all</strong>).</li>
+                    <li><strong>Beginning</strong>: Resolve start-of-turn triggers and score 1 point for each battlefield you hold.</li>
+                    <li><strong>Channel</strong>: Click <strong>Channel</strong> twice to move 2 runes from your Rune Deck into play.</li>
+                    <li><strong>Draw</strong>: Draw 1 card from your Main Deck (press <kbd>D</kbd>).</li>
+                    <li><strong>Main</strong>: Play units to your Base, cast spells/gear, move ready units to Battlefields, or hide cards face-down.</li>
+                    <li><strong>End</strong>: Clear temporary damage, empty unused Rune Pool energy, and click <strong>Pass turn</strong>.</li>
+                  </ol>
+                </section>
+                <section>
+                  <h3>Battlefields &amp; Showdowns</h3>
+                  <p>Drag units from your <strong>Base</strong> onto a shared center <strong>Battlefield</strong> to move or contest it. Click <strong>Showdown</strong> in the top bar when both players have units at a battlefield and exchange reactions on the <strong>Chain</strong>. Score 1 point when you conquer or hold a battlefield (first to 8 points wins).</p>
+                </section>
+                <section>
+                  <h3>Hidden cards (face-down)</h3>
+                  <p>Cards with <strong>Hidden</strong> can be played face-down at a battlefield you control (or Base in sandbox). Click a card in your hand → choose a destination → click <strong>Play hidden</strong>. Opponents only see a card back until you click the card and choose <strong>Flip face-up (Reveal)</strong> (which also locks Undo).</p>
+                </section>
+                <section>
+                  <h3>Chain &amp; Responses</h3>
+                  <p>Drag a spell onto the <strong>Chain</strong> pill (or click <strong>Play to Chain</strong> in the Inspector). Opponents can respond, click <strong>Pass priority</strong>, <strong>Counter</strong>, or <strong>Resolve</strong> top-down (last in, first out).</p>
+                </section>
+              </>
+            ) : (
+              <>
+                <section>
+                  <h3>Turn order</h3>
+                  <ol>
+                    <li><strong>Beginning</strong>: Untap all permanents (<strong>Untap all</strong>), resolve upkeep triggers, and draw 1 card (<kbd>D</kbd>).</li>
+                    <li><strong>Main 1</strong>: Play a land (auto-places in Lands row), cast creatures and spells.</li>
+                    <li><strong>Combat</strong>: Declare attackers (tap with double-click or <kbd>T</kbd>), blockers, and assign combat damage.</li>
+                    <li><strong>Main 2</strong>: Cast remaining spells or play a land if you haven't yet.</li>
+                    <li><strong>End</strong>: Resolve end-step triggers, discard down to 7, and click <strong>Pass turn</strong>.</li>
+                  </ol>
+                </section>
+                <section>
+                  <h3>Stack &amp; Face-down cards</h3>
+                  <p>Drag spells onto the <strong>Stack</strong> pill (or click <strong>Cast to Stack</strong>) so opponents can counter or respond before resolving. For Morph/Disguise/Cloak/Manifest, use <strong>Play hidden</strong> in the Inspector and <strong>Flip face-up (Reveal)</strong> when turning it over.</p>
+                </section>
+              </>
+            )}
+            <section>
+              <h3>Guided vs Freeform mode</h3>
+              <p><strong>Guided (Strict)</strong> prevents out-of-turn plays (use <strong>Chain/Stack</strong> to respond on an opponent's turn) and highlights helpers like <strong>Start turn</strong>, <strong>Auto-pay</strong> runes, and <strong>Conquer +1</strong>. <strong>Freeform (Sandbox)</strong> lets anyone move any card at any time. The host can switch modes anytime from the top bar.</p>
+            </section>
+            <section>
+              <h3>Tabletop controls</h3>
+              <ul>
+                <li><strong>Hover</strong> any card for an enlarged preview · <strong>Click</strong> or <kbd>Space</kbd> to pin the Inspector · <kbd>Esc</kbd> to close.</li>
+                <li><strong>Drag &amp; drop</strong> cards between Hand, Base/Battlefield rows, Shared Battlefields, Piles, and Stack/Chain.</li>
+                <li><strong>Double-click</strong>, hover <strong>Tap/Exhaust</strong> button, or press <kbd>T</kbd> to tap/exhaust directly.</li>
+                <li><strong>+ Token</strong> spawns Riftbound catalog tokens or custom tokens directly to Base or a Battlefield (remove them from the Inspector).</li>
+                <li><kbd>Ctrl/⌘+Z</kbd> Undoes consecutive public moves (automatically locks after drawing, revealing/flipping, or an opponent's action).</li>
+              </ul>
+            </section>
           </div>
         </Modal>
       )}

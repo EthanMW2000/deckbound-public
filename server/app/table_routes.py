@@ -33,7 +33,8 @@ class CreateTable(tt.Input):
     game: Game
     format: str | None = Field(default=None, max_length=30)
     mode: tt.Mode = "any"
-    capacity: int = Field(default=2, ge=2, le=4)
+    rules_mode: tt.RulesMode = "freeform"
+    capacity: int = Field(default=2, ge=1, le=4)
 
 
 class JoinTable(tt.Input):
@@ -43,6 +44,7 @@ class JoinTable(tt.Input):
 class SelectSeat(tt.Input):
     seat: int | None = Field(default=None, ge=1, le=4)
     deck_id: str | None = Field(default=None, max_length=64)
+    battlefield_id: str | None = Field(default=None, max_length=64)
 
 
 class SelectPlaymat(tt.Input):
@@ -74,8 +76,18 @@ def _deck_summary(state: dict, deck) -> dict:
     badge = "theory" if deck.status == "idea" else "owned"
     eligible = state["mode"] == "any" or (state["mode"] == badge and (badge == "theory" or deck.collection_verified))
     fits = sum(line.qty for line in deck.cards) + bool(deck.legend) + bool(deck.champion) <= tt.MAX_CARDS
-    return {"name": deck.name, "badge": badge, "collection_verified": deck.collection_verified,
-            "eligible": eligible and fits and deck.game == state["game"] and deck.format == state["format"]}
+    summary = {"name": deck.name, "badge": badge, "collection_verified": deck.collection_verified,
+               "eligible": eligible and fits and deck.game == state["game"] and deck.format == state["format"]}
+    if deck.game == "riftbound":
+        seen: set[str] = set()
+        bfs = []
+        for line in deck.cards:
+            if line.zone == "battlefield" and line.card.id not in seen:
+                seen.add(line.card.id)
+                bfs.append({"id": line.card.id, "name": line.card.name, "img_url": line.card.img_url})
+        if bfs:
+            summary["battlefields"] = bfs
+    return summary
 
 
 class TableHub:
@@ -155,7 +167,7 @@ def router(db, authenticate, load_deck) -> APIRouter:
             conn.execute("INSERT INTO table_members VALUES (?, ?)", (table_id, c.user_id))
             state = {"id": table_id, "invite_code": code, "host_id": c.user_id, "status": "lobby",
                      "name": body.name.strip(), "game": body.game, "format": game_format, "mode": body.mode,
-                     "capacity": body.capacity, "seats": [_new_seat(c, 1)]}
+                     "rules_mode": body.rules_mode, "capacity": body.capacity, "seats": [_new_seat(c, 1)]}
             return tt.append(conn, table_id, None, {"type": "created", "state": state})
 
         return await hub.change(c.user_id, create)
@@ -206,16 +218,21 @@ def router(db, authenticate, load_deck) -> APIRouter:
             if number != seat["seat"] and any(s["seat"] == number for s in state["seats"]):
                 raise HTTPException(409, "That seat is occupied.")
             deck_id = seat["deck_id"]
+            battlefield_id = seat.get("battlefield_id")
             if "deck_id" in body.model_fields_set:
                 deck_id = body.deck_id
+                battlefield_id = None
                 if deck_id is not None:
                     deck = load_deck(conn, seat["workspace_id"], deck_id)
                     if not _deck_summary(state, deck)["eligible"]:
                         raise HTTPException(422, "This deck does not meet the table's game, format, mode or size requirements.")
-            if (seat["seat"], seat["deck_id"]) == (number, deck_id):
+            if "battlefield_id" in body.model_fields_set:
+                battlefield_id = body.battlefield_id
+            if (seat["seat"], seat["deck_id"], seat.get("battlefield_id")) == (number, deck_id, battlefield_id):
                 return state
             return tt.append(conn, table_id, state, {"type": "selected", "user_id": c.user_id,
-                                                     "seat": number, "deck_id": deck_id})
+                                                     "seat": number, "deck_id": deck_id,
+                                                     "battlefield_id": battlefield_id})
 
         return await hub.change(c.user_id, select)
 
@@ -237,7 +254,8 @@ def router(db, authenticate, load_deck) -> APIRouter:
             if state["host_id"] != c.user_id:
                 raise HTTPException(403, "Only the host can start the table.")
             _lobby(state)
-            if len(state["seats"]) < 2:
+            min_players = 1 if state["capacity"] == 1 else 2
+            if len(state["seats"]) < min_players:
                 raise HTTPException(409, "At least two players are required to start.")
             seats = []
             for seat in state["seats"]:
@@ -256,7 +274,7 @@ def router(db, authenticate, load_deck) -> APIRouter:
                 life = 40 if state["format"] == "commander" else 20 if state["game"] == "magic" else 0
                 seat_data = {k: seat[k] for k in ("seat", "user_id", "display_name")} | {
                     "deck": summary, "zones": tt.build_zones(deck), "life": life, "counters": {},
-                    "playmat": seat.get("playmat"),
+                    "playmat": seat.get("playmat"), "battlefield_id": seat.get("battlefield_id"),
                 }
                 if state["game"] == "riftbound":
                     seat_data["rune_pool"] = {"energy": 0, "power": {}}
@@ -268,6 +286,44 @@ def router(db, authenticate, load_deck) -> APIRouter:
             })
 
         return await hub.change(c.user_id, start)
+
+    @api.get("/api/tables/{table_id}/tokens")
+    def list_tokens(table_id: str, c=session):
+        with db() as conn:
+            state = tt.load(conn, table_id)
+            tt.seat_for(state, c.user_id)
+            rows = conn.execute(
+                "SELECT id, name, img_url, type, might, text, domains FROM cards "
+                "WHERE game = ? AND supertype = 'Token' ORDER BY name",
+                (state["game"],),
+            ).fetchall()
+            return [
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "img_url": r["img_url"],
+                    "type": r["type"] or "Token",
+                    "might": r["might"],
+                    "text": r["text"] or "",
+                    "domains": json.loads(r["domains"]) if isinstance(r["domains"], str) and r["domains"] else [],
+                }
+                for r in rows
+            ]
+
+    @api.delete("/api/tables/{table_id}", status_code=204)
+    async def close_table(table_id: str, c=session):
+        def remove():
+            with db() as conn:
+                state = tt.load(conn, table_id)
+                tt.seat_for(state, c.user_id)
+                if state["host_id"] != c.user_id:
+                    raise HTTPException(403, "Only the host can close the table.")
+                tt.delete_table(conn, table_id)
+
+        async with hub.lock:
+            await run_in_threadpool(remove)
+            for queue in list(hub.peers.get(table_id, {})):
+                hub.offer(queue, None)
 
     @root.websocket("/ws/tables/{table_id}")
     async def table_socket(socket: WebSocket, table_id: str):
@@ -307,6 +363,10 @@ def router(db, authenticate, load_deck) -> APIRouter:
         async def outbound():
             while True:
                 view = await queue.get()
+                if view is None:
+                    await send({"type": "closed"})
+                    await socket.close(4404)
+                    return
                 await run_in_threadpool(authenticate, authorization)
                 await send({"type": "state", "table": view})
 

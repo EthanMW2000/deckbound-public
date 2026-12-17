@@ -475,3 +475,178 @@ def test_undo_redo_and_hidden_info_guardrails(client, alice, friend):
             assert theirs["can_undo"] is True
             owner.send_json({"type": "undo"})
             assert owner.receive_json()["status"] == 409
+
+
+def test_close_table_host_only_and_notifies_peers(client, alice, friend):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="riftbound")
+    result(join(client, guest, t))
+
+    # Non-host cannot close the table
+    assert client.delete(f"/api/tables/{t['id']}", headers=guest).status_code == 403
+
+    # Host closes the table -> connected guest receives closed event and table is deleted
+    with client.websocket_connect(f"/ws/tables/{t['id']}", headers=guest) as peer:
+        assert recv(peer)["id"] == t["id"]
+        res = client.delete(f"/api/tables/{t['id']}", headers=host)
+        assert res.status_code == 204
+        assert peer.receive_json() == {"type": "closed"}
+
+    assert client.get(f"/api/tables/{t['id']}", headers=host).status_code == 404
+    assert all(row["id"] != t["id"] for row in result(client.get("/api/tables", headers=host)))
+
+
+def test_face_down_hidden_cards_privacy_and_undo_lock(client, alice, friend):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="riftbound", format="standard")
+    result(join(client, guest, t))
+    cards = [
+        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, guest):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as owner:
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            recv(owner)
+            recv(opponent)
+
+            owner.send_json({"type": "draw", "count": 1})
+            ours, _ = recv(owner), recv(opponent)
+            card_id = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+
+            # Play hidden onto a shared battlefield -> owner sees card, opponent only sees scrubbed hidden card
+            owner.send_json({"type": "move", "from_zone": "hand", "to_zone": "bf:bf-1", "card_id": card_id, "face_down": True})
+            ours, theirs = recv(owner), recv(opponent)
+            owner_card = ours["battlefields"][0]["cards"][0]
+            opp_card = theirs["battlefields"][0]["cards"][0]
+            assert owner_card["face_down"] is True
+            assert owner_card["card"]["id"] == "ogn-002"
+            assert opp_card["face_down"] is True
+            assert opp_card["card"]["id"] == ""
+            assert opp_card["card"]["name"] == "Hidden card"
+            assert opp_card["card"]["img_url"] is None
+
+            # Flip face-up -> reveals card to opponent and locks Undo
+            owner.send_json({"type": "flip", "zone": "bf:bf-1", "card_id": card_id, "face_down": False})
+            ours, theirs = recv(owner), recv(opponent)
+            assert theirs["battlefields"][0]["cards"][0]["card"]["id"] == "ogn-002"
+            assert ours["can_undo"] is False
+
+
+def test_solo_tokens_autopay_conquer_and_start_turn(client, alice):
+    host = alice[0]
+    res = client.post("/api/tables", headers=host, json={
+        "name": "Solo Goldfish", "game": "riftbound", "format": "standard",
+        "mode": "any", "rules_mode": "guided", "capacity": 1,
+    })
+    t = result(res, 201)
+    assert t["capacity"] == 1
+    assert t["rules_mode"] == "guided"
+    cards = [
+        {"card_id": "ogn-002", "qty": 4, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 4, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    d = deck(client, host, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+    lobby = result(client.put(f"/api/tables/{t['id']}/seat", headers=host, json={
+        "deck_id": d["id"], "battlefield_id": "ogn-040",
+    }))
+    assert lobby["seats"][0]["battlefield_id"] == "ogn-040"
+    assert lobby["seats"][0]["deck"]["battlefields"][0]["id"] == "ogn-040"
+
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    assert started["status"] == "started"
+    assert len(started["battlefields"]) == 2
+    assert started["battlefields"][0]["card"]["id"] == "ogn-040"
+
+    # Tokens endpoint returns a list (even when test DB has no Token supertype seeded)
+    assert isinstance(result(client.get(f"/api/tables/{t['id']}/tokens", headers=host)), list)
+
+    with client.websocket_connect(f"/ws/tables/{t['id']}", headers=host) as ws:
+        recv(ws)
+        # Auto start turn -> channels 2 runes, draws 1 card, advances to main
+        ws.send_json({"type": "auto_start_turn"})
+        state = recv(ws)
+        seat1 = by_seat(state, 1)
+        assert state["turn"]["phase"] == "main"
+        assert seat1["zones"]["runes"]["count"] == 2
+        assert seat1["zones"]["hand"]["count"] == 1
+
+        # Auto-pay 1 Energy + 1 Power -> exhausts 1 rune and recycles 1 rune back to rune_deck
+        ws.send_json({"type": "auto_pay_runes", "energy": 1, "power": 1, "label": "Test spell"})
+        state = recv(ws)
+        seat1 = by_seat(state, 1)
+        assert seat1["zones"]["runes"]["count"] == 1
+        assert seat1["zones"]["rune_deck"]["count"] == 3
+
+        # Spawn 2 custom Recruit tokens onto bf-1, conquer bf-1 (+1 point), then remove one token
+        ws.send_json({"type": "spawn_token", "to_zone": "bf:bf-1", "name": "Recruit", "might": 1, "count": 2})
+        state = recv(ws)
+        bf_cards = state["battlefields"][0]["cards"]
+        assert len(bf_cards) == 2
+        assert bf_cards[0]["is_token"] is True
+        assert bf_cards[0]["card"]["name"] == "Recruit"
+
+        ws.send_json({"type": "conquer_battlefield", "battlefield_id": "bf-1", "score": True})
+        state = recv(ws)
+        assert state["battlefields"][0]["controller_seat"] == 1
+        assert by_seat(state, 1)["life"] == 1
+
+        ws.send_json({"type": "remove_token", "zone": "bf:bf-1", "card_id": bf_cards[0]["instance_id"]})
+        state = recv(ws)
+        assert len(state["battlefields"][0]["cards"]) == 1
+
+
+def test_guided_mode_enforcement_and_host_toggle(client, alice, friend):
+    host, guest = alice[0], friend[0]
+    t = result(client.post("/api/tables", headers=host, json={
+        "name": "Guided Match", "game": "riftbound", "format": "standard",
+        "mode": "any", "rules_mode": "guided", "capacity": 2,
+    }), 201)
+    result(join(client, guest, t))
+    cards = [
+        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, guest):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as owner:
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            recv(owner)
+            recv(opponent)
+
+            opponent.send_json({"type": "draw", "count": 1})
+            _, theirs = recv(owner), recv(opponent)
+            opp_card_id = by_seat(theirs, 2)["zones"]["hand"]["cards"][0]["instance_id"]
+
+            # Guided mode blocks non-active seat from passing turn or playing to Base out-of-turn
+            opponent.send_json({"type": "pass_turn"})
+            err = opponent.receive_json()
+            assert err["type"] == "error" and err["status"] == 409
+
+            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": opp_card_id})
+            err2 = opponent.receive_json()
+            assert err2["type"] == "error" and err2["status"] == 409
+
+            # Host switches to freeform -> opponent can now move freely
+            owner.send_json({"type": "set_rules_mode", "rules_mode": "freeform"})
+            ours, theirs = recv(owner), recv(opponent)
+            assert ours["rules_mode"] == "freeform"
+
+            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": opp_card_id})
+            _, theirs = recv(owner), recv(opponent)
+            assert by_seat(theirs, 2)["zones"]["board"]["count"] == 1
+
+
+

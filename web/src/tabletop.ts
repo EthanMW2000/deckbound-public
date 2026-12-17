@@ -3,7 +3,24 @@ import { token } from "./api";
 import type { Card, DeckFormat, Game } from "./types";
 
 export type TableMode = "any" | "owned" | "theory";
-export type TableDeck = { name: string; badge: "owned" | "theory"; collection_verified: boolean; eligible: boolean };
+export type RulesMode = "freeform" | "guided";
+export type TableBattlefieldChoice = { id: string; name: string; img_url: string | null };
+export type TableToken = {
+  id: string;
+  name: string;
+  img_url: string | null;
+  type: string;
+  might: number | null;
+  text: string;
+  domains: string[];
+};
+export type TableDeck = {
+  name: string;
+  badge: "owned" | "theory";
+  collection_verified: boolean;
+  eligible: boolean;
+  battlefields?: TableBattlefieldChoice[];
+};
 export type TableCardInfo = Pick<Card, "id" | "name" | "img_url" | "orientation"> & Partial<Pick<
   Card,
   "type" | "supertype" | "domains" | "energy" | "might" | "power" | "text" | "set_code" | "extra"
@@ -14,6 +31,8 @@ export type TableCard = {
   tapped: boolean;
   counters: Record<string, number>;
   revealed: boolean;
+  face_down?: boolean;
+  is_token?: boolean;
   row?: "front" | "back";
   owner_seat?: number;
   controller_seat?: number;
@@ -52,6 +71,7 @@ export type TableSeat = {
   display_name: string;
   deck: TableDeck | null;
   deck_id?: string | null;
+  battlefield_id?: string | null;
   playmat?: string | null;
   life?: number;
   counters?: Record<string, number>;
@@ -65,6 +85,7 @@ export type TableState = {
   game: Game;
   format: DeckFormat;
   mode: TableMode;
+  rules_mode?: RulesMode;
   capacity: number;
   status: "lobby" | "started";
   your_seat: number;
@@ -83,7 +104,8 @@ export type TableState = {
 };
 export type TableAction =
   | { type: "draw" | "mulligan"; count: number }
-  | { type: "move"; from_zone: string; to_zone: string; card_id?: string; position: "top" | "bottom"; row?: "front" | "back" }
+  | { type: "move"; from_zone: string; to_zone: string; card_id?: string; position: "top" | "bottom"; row?: "front" | "back"; face_down?: boolean }
+  | { type: "flip"; zone: string; card_id: string; face_down: boolean }
   | { type: "tap"; zone: string; card_id: string; tapped: boolean }
   | { type: "counter"; name: string; value: number; zone?: string; card_id?: string }
   | { type: "life"; value: number }
@@ -100,7 +122,13 @@ export type TableAction =
   | { type: "counter_stack"; stack_id: string; countered: boolean }
   | { type: "resolve_stack"; stack_id?: string; to_zone?: string }
   | { type: "undo" }
-  | { type: "redo" };
+  | { type: "redo" }
+  | { type: "set_rules_mode"; rules_mode: RulesMode }
+  | { type: "spawn_token"; to_zone: string; card_id?: string; name?: string; might?: number; text?: string; count?: number }
+  | { type: "remove_token"; zone: string; card_id: string }
+  | { type: "auto_pay_runes"; energy: number; power: number; domain?: string; label?: string }
+  | { type: "auto_start_turn" }
+  | { type: "conquer_battlefield"; battlefield_id: string; score?: boolean };
 
 export type PlaymatOption = {
   id: string;
@@ -153,6 +181,10 @@ export const FORMAT_LABEL: Record<DeckFormat, string> = {
   standard: "Standard", commander: "Commander", constructed: "60-card constructed",
 };
 export const MODE_LABEL: Record<TableMode, string> = { any: "Any", owned: "Owned only", theory: "Theory only" };
+export const RULES_MODE_LABEL: Record<RulesMode, string> = {
+  freeform: "Freeform (Sandbox)",
+  guided: "Guided (Strict)",
+};
 const ZONE_LABELS: Record<string, string> = {
   library: "Library", deck: "Main deck", hand: "Hand", battlefield: "Battlefield", board: "Base",
   graveyard: "Graveyard", exile: "Exile", command_zone: "Command zone", runes: "Runes", rune_deck: "Rune deck",
@@ -180,7 +212,7 @@ export function inviteCode(text: string) {
 
 export type LogEntry = { version: number; detail: string };
 type Connection = "connecting" | "live" | "offline" | "closed";
-type TableMessage = { type: "state"; table: TableState } | { type: "error"; status: number; detail: string };
+type TableMessage = { type: "state"; table: TableState } | { type: "error"; status: number; detail: string } | { type: "closed" };
 const countersText = (counters: Record<string, number> = {}) =>
   Object.entries(counters).map(([name, amount]) => `${name} ${amount}`).join(", ") || "none";
 
@@ -281,6 +313,15 @@ export function useTableSocket(id: string) {
       ws.onmessage = (event) => {
         if (stopped) return;
         const msg = JSON.parse(event.data) as TableMessage;
+        if (msg.type === "closed") {
+          stopped = true;
+          setConnection("closed");
+          setTable(null);
+          setLog([]);
+          setError("This table was closed by the host.");
+          ws.close();
+          return;
+        }
         if (msg.type === "error") {
           setError(msg.detail);
           return;

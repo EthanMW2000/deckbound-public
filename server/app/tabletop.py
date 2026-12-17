@@ -41,9 +41,10 @@ MAX_CARDS = 500
 MAX_STACK = 40
 MAX_UNDO = 25
 Mode = Literal["owned", "theory", "any"]
+RulesMode = Literal["freeform", "guided"]
 RNG = secrets.SystemRandom()
 
-UNDO_LOCKING_ACTIONS = frozenset({"draw", "shuffle", "mulligan", "reveal", "pass_turn"})
+UNDO_LOCKING_ACTIONS = frozenset({"draw", "shuffle", "mulligan", "reveal", "pass_turn", "auto_start_turn"})
 
 CARD_FIELDS = {
     "id", "name", "img_url", "orientation", "type", "supertype",
@@ -108,7 +109,8 @@ def build_battlefields(game: Game, seats: list[dict]) -> list[dict]:
             break
         bf_pile = seat["zones"].get("battlefields") or []
         if bf_pile:
-            picked = bf_pile[0]
+            chosen_id = seat.get("battlefield_id")
+            picked = next((c for c in bf_pile if c["card"]["id"] == chosen_id), bf_pile[0])
             battlefields.append({
                 "id": f"bf-{len(battlefields) + 1}",
                 "name": picked["card"]["name"],
@@ -118,6 +120,18 @@ def build_battlefields(game: Game, seats: list[dict]) -> list[dict]:
                 "contested": False,
                 "cards": [],
             })
+            if len(ordered) == 1 and len(battlefields) < target:
+                second = next((c for c in bf_pile if c["instance_id"] != picked["instance_id"]), None)
+                if second:
+                    battlefields.append({
+                        "id": f"bf-{len(battlefields) + 1}",
+                        "name": second["card"]["name"],
+                        "card": second["card"],
+                        "owner_seat": seat["seat"],
+                        "controller_seat": None,
+                        "contested": False,
+                        "cards": [],
+                    })
     while len(battlefields) < target:
         idx = len(battlefields) + 1
         battlefields.append({
@@ -168,12 +182,33 @@ def _next_seat(state: dict, current: int) -> int:
     return ordered[(idx + 1) % len(ordered)]
 
 
+def _project_card(entry: dict, viewer_seat: int, default_owner_seat: int) -> dict:
+    if not entry.get("face_down"):
+        return entry
+    owner = entry.get("controller_seat") or entry.get("owner_seat") or default_owner_seat
+    if owner == viewer_seat:
+        return entry
+    scrubbed = {
+        "instance_id": entry["instance_id"],
+        "card": {"id": "", "name": "Hidden card", "img_url": None, "orientation": "portrait"},
+        "tapped": entry.get("tapped", False),
+        "counters": entry.get("counters", {}),
+        "revealed": False,
+        "face_down": True,
+    }
+    for key in ("row", "owner_seat", "controller_seat"):
+        if key in entry:
+            scrubbed[key] = entry[key]
+    return scrubbed
+
+
 def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, include_zones: bool = True) -> dict:
     own = seat_for(state, user_id)
     out = {key: state[key] for key in ("id", "version", "name", "game", "format", "mode", "capacity", "status")}
     out.update(
         your_seat=own["seat"],
         host_seat=seat_for(state, state["host_id"])["seat"],
+        rules_mode=state.get("rules_mode", "freeform"),
         seats=[],
     )
     if state.get("playmat") is not None:
@@ -181,7 +216,13 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
     if state["status"] == "started":
         out["turn"] = state.get("turn") or initial_turn(state["game"], state["seats"])
         out["stack"] = state.get("stack", [])
-        out["battlefields"] = state.get("battlefields", [])
+        out["battlefields"] = [
+            {
+                **bf,
+                "cards": [_project_card(c, own["seat"], bf.get("owner_seat") or 0) for c in bf.get("cards", [])],
+            }
+            for bf in state.get("battlefields", [])
+        ]
         history = state.get("history") or []
         redo_stack = state.get("redo_stack") or []
         can_undo = bool(history and history[-1]["seat"] == own["seat"])
@@ -204,6 +245,8 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
             view["playmat"] = seat["playmat"]
         if mine and state["status"] == "lobby":
             view["deck_id"] = seat["deck_id"]
+            if seat.get("battlefield_id") is not None:
+                view["battlefield_id"] = seat["battlefield_id"]
         if include_zones and "zones" in seat:
             view.update(life=seat["life"], counters=seat["counters"], zones={})
             if state["game"] == "riftbound":
@@ -212,7 +255,7 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
                 zone_view: dict = {"count": len(pile)}
                 if not _shuffled_zone(zone, state["game"]):
                     if mine or zone not in ("hand", "sideboard"):
-                        zone_view["cards"] = pile
+                        zone_view["cards"] = [_project_card(c, own["seat"], seat["seat"]) for c in pile]
                     elif revealed := [card for card in pile if card["revealed"]]:
                         zone_view["cards"] = revealed
                 view["zones"][zone] = zone_view
@@ -231,6 +274,13 @@ def load(conn: sqlite3.Connection, table_id: str) -> dict:
         apply_event(state, json.loads(event["event"]))
         state["version"] = event["version"]
     return state
+
+
+def delete_table(conn: sqlite3.Connection, table_id: str) -> None:
+    conn.execute("DELETE FROM table_events WHERE table_id = ?", (table_id,))
+    conn.execute("DELETE FROM table_snapshots WHERE table_id = ?", (table_id,))
+    conn.execute("DELETE FROM table_members WHERE table_id = ?", (table_id,))
+    conn.execute("DELETE FROM tables WHERE id = ?", (table_id,))
 
 
 def append(conn: sqlite3.Connection, table_id: str, state: dict | None, event: dict) -> dict:
@@ -253,7 +303,12 @@ def apply_event(state: dict | None, event: dict) -> dict:
     if kind == "joined":
         state["seats"].append(event["seat"])
     elif kind == "selected":
-        seat_for(state, event["user_id"]).update(seat=event["seat"], deck_id=event["deck_id"])
+        updates = {"seat": event["seat"], "deck_id": event["deck_id"]}
+        if "battlefield_id" in event:
+            updates["battlefield_id"] = event["battlefield_id"]
+        seat_for(state, event["user_id"]).update(updates)
+    elif kind == "rules_mode":
+        state["rules_mode"] = event["rules_mode"]
     elif kind == "playmat":
         if event["scope"] == "table":
             state["playmat"] = event["playmat"]
@@ -291,6 +346,14 @@ class Move(Input):
     card_id: str | None = Field(default=None, max_length=32)
     position: Literal["top", "bottom"] = "bottom"
     row: Literal["front", "back"] | None = None
+    face_down: bool | None = None
+
+
+class Flip(Input):
+    type: Literal["flip"]
+    zone: str = Field(max_length=40)
+    card_id: str = Field(max_length=32)
+    face_down: bool
 
 
 class Tap(Input):
@@ -396,11 +459,51 @@ class Redo(Input):
     type: Literal["redo"]
 
 
+class SetRulesMode(Input):
+    type: Literal["set_rules_mode"]
+    rules_mode: RulesMode
+
+
+class SpawnToken(Input):
+    type: Literal["spawn_token"]
+    to_zone: str = Field(max_length=40)
+    card_id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, min_length=1, max_length=60)
+    might: int | None = Field(default=None, ge=0, le=99)
+    text: str | None = Field(default=None, max_length=200)
+    count: int = Field(default=1, ge=1, le=10)
+
+
+class RemoveToken(Input):
+    type: Literal["remove_token"]
+    zone: str = Field(max_length=40)
+    card_id: str = Field(max_length=32)
+
+
+class AutoPayRunes(Input):
+    type: Literal["auto_pay_runes"]
+    energy: int = Field(default=0, ge=0, le=20)
+    power: int = Field(default=0, ge=0, le=10)
+    domain: str | None = Field(default=None, max_length=24)
+    label: str | None = Field(default=None, max_length=80)
+
+
+class AutoStartTurn(Input):
+    type: Literal["auto_start_turn"]
+
+
+class ConquerBattlefield(Input):
+    type: Literal["conquer_battlefield"]
+    battlefield_id: str = Field(max_length=32)
+    score: bool = True
+
+
 ACTION = TypeAdapter(Annotated[
-    Draw | Move | Tap | Counter | Life | Shuffle | Reveal | Mulligan
+    Draw | Move | Flip | Tap | Counter | Life | Shuffle | Reveal | Mulligan
     | SetPlaymat | PassTurn | SetPhase | SetShowdown | ClaimBattlefield
     | RunePool | PushStack | PassPriority | CounterStack | ResolveStack
-    | Undo | Redo,
+    | Undo | Redo | SetRulesMode | SpawnToken | RemoveToken
+    | AutoPayRunes | AutoStartTurn | ConquerBattlefield,
     Field(discriminator="type"),
 ])
 
@@ -445,6 +548,8 @@ def _locks_undo(game: Game, action: dict) -> bool:
     kind = action["type"]
     if kind in UNDO_LOCKING_ACTIONS:
         return True
+    if kind == "flip" and not action["face_down"]:
+        return True
     if kind == "move" and not _is_bf_zone(action["from_zone"]) and _shuffled_zone(action["from_zone"], game):
         return True
     return False
@@ -482,6 +587,7 @@ def _move_card(source: list[dict], dest: list[dict], card: dict, position: str =
     if source is not dest and not preserve_state:
         card.update(tapped=False, counters={}, revealed=False)
         card.pop("row", None)
+        card.pop("face_down", None)
     dest.insert(0 if position == "top" else len(dest), card)
 
 
@@ -554,6 +660,15 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         return card
 
     kind = action["type"]
+    guided = state.get("rules_mode") == "guided" and len(state["seats"]) > 1
+    if guided and turn.get("active_seat") != seat["seat"]:
+        if kind in ("pass_turn", "set_phase", "auto_start_turn"):
+            raise HTTPException(409, "Guided mode: only the active player can advance the turn.")
+        if kind == "move" and action["from_zone"] == "hand" and (
+            action["to_zone"] in ("board", "battlefield") or _is_bf_zone(action["to_zone"])
+        ) and not turn.get("showdown") and not stack:
+            raise HTTPException(409, "Guided mode: play cards on your own turn (or use Stack/Chain to respond).")
+
     if kind == "set_playmat":
         pm = validate_playmat(action["playmat"])
         if action["scope"] == "table":
@@ -585,11 +700,21 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
             or (zone == to_zone)
         )
         _move_card(source, dest, card, action["position"], preserve_state=preserve)
+        if action.get("face_down") is True:
+            card["face_down"] = True
+        elif action.get("face_down") is False:
+            card.pop("face_down", None)
         if _is_bf_zone(to_zone):
             card.setdefault("owner_seat", seat["seat"])
             card["controller_seat"] = seat["seat"]
         elif game == "magic" and to_zone == "battlefield":
             card["row"] = action.get("row") or card.get("row") or _default_row(card["card"])
+    elif kind == "flip":
+        card = visible_card(action["zone"], action["card_id"])
+        if action["face_down"]:
+            card["face_down"] = True
+        else:
+            card.pop("face_down", None)
     elif kind == "tap":
         visible_card(action["zone"], action["card_id"])["tapped"] = action["tapped"]
     elif kind == "reveal":
@@ -718,6 +843,101 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
                     card["row"] = _default_row(card["card"])
                 owner["zones"][to_zone].append(card)
         turn["priority_seat"] = turn["active_seat"]
+    elif kind == "spawn_token":
+        to_zone = action["to_zone"]
+        dest = pile(to_zone)
+        token_info = action.get("token_card") or {
+            "id": "token",
+            "name": action.get("name") or "Token",
+            "img_url": None,
+            "orientation": "portrait",
+            "type": "Token",
+            "supertype": "Token",
+            "might": action.get("might"),
+            "text": action.get("text") or "",
+        }
+        ids = action.get("instance_ids") or [secrets.token_hex(16) for _ in range(action["count"])]
+        for iid in ids:
+            entry: dict = {
+                "instance_id": iid,
+                "card": copy.deepcopy(token_info),
+                "tapped": False,
+                "counters": {},
+                "revealed": False,
+                "is_token": True,
+            }
+            if _is_bf_zone(to_zone):
+                entry["owner_seat"] = seat["seat"]
+                entry["controller_seat"] = seat["seat"]
+            elif game == "magic" and to_zone == "battlefield":
+                entry["row"] = "front"
+            dest.append(entry)
+    elif kind == "remove_token":
+        card = visible_card(action["zone"], action["card_id"])
+        if not card.get("is_token"):
+            raise HTTPException(422, "Only spawned tokens can be removed from the table.")
+        pile(action["zone"]).remove(card)
+    elif kind == "auto_pay_runes":
+        if game != "riftbound":
+            raise HTTPException(422, "Auto-pay runes is only available in Riftbound.")
+        pool = seat.setdefault("rune_pool", {"energy": 0, "power": {}})
+        energy_need = action["energy"]
+        power_need = action["power"]
+        domain = (action.get("domain") or "").strip()
+        from_pool = min(pool.get("energy", 0), energy_need)
+        energy_from_runes = energy_need - from_pool
+        runes_pile = piles["runes"]
+        ready_runes = [r for r in runes_pile if not r.get("tapped")]
+        if len(ready_runes) < energy_from_runes:
+            raise HTTPException(409, f"Not enough ready runes to pay {energy_need} Energy.")
+        if len(runes_pile) < power_need:
+            raise HTTPException(409, f"Not enough runes in play to recycle {power_need} Power.")
+        if from_pool:
+            pool["energy"] = pool.get("energy", 0) - from_pool
+        for r in ready_runes[:energy_from_runes]:
+            r["tapped"] = True
+        if power_need:
+            def _domain_score(r: dict) -> tuple[int, int]:
+                domains = r["card"].get("domains") or []
+                matches = 0 if (domain and any(d.lower() == domain.lower() for d in domains)) else 1
+                exhausted_first = 0 if r.get("tapped") else 1
+                return (matches, exhausted_first)
+            to_recycle = sorted(runes_pile, key=_domain_score)[:power_need]
+            for r in to_recycle:
+                _move_card(runes_pile, piles["rune_deck"], r, "bottom")
+    elif kind == "auto_start_turn":
+        if game == "riftbound":
+            for z in ("board", "runes", "legend", "champion"):
+                for c in piles.get(z, []):
+                    c["tapped"] = False
+            held = 0
+            for bf in state.get("battlefields", []):
+                if bf.get("controller_seat") == seat["seat"]:
+                    held += 1
+                for c in bf.get("cards", []):
+                    if c.get("controller_seat", c.get("owner_seat")) == seat["seat"]:
+                        c["tapped"] = False
+            if held:
+                seat["life"] = seat.get("life", 0) + held
+            for _ in range(min(2, len(piles.get("rune_deck", [])))):
+                _move_card(piles["rune_deck"], piles["runes"], piles["rune_deck"][0])
+            if piles.get("deck"):
+                _move_card(piles["deck"], piles["hand"], piles["deck"][0])
+            turn["phase"] = "main"
+        else:
+            for c in piles.get("battlefield", []):
+                c["tapped"] = False
+            if piles.get("library"):
+                _move_card(piles["library"], piles["hand"], piles["library"][0])
+            turn["phase"] = "main1"
+    elif kind == "conquer_battlefield":
+        if game != "riftbound":
+            raise HTTPException(422, "Battlefields are only available in Riftbound.")
+        bf = _battlefield_by_id(state, action["battlefield_id"])
+        bf["controller_seat"] = seat["seat"]
+        bf["contested"] = False
+        if action.get("score", True):
+            seat["life"] = seat.get("life", 0) + 1
     else:
         zone = action["zone"] if kind == "shuffle" else deck_zone
         if not _shuffled_zone(zone, game):
@@ -745,6 +965,12 @@ def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> d
         return append(conn, state["id"], state, {
             "type": "playmat", "user_id": user_id, "scope": action["scope"], "playmat": pm,
         })
+    if action["type"] == "set_rules_mode":
+        if state["host_id"] != user_id:
+            raise HTTPException(403, "Only the host can change Guided/Freeform mode.")
+        return append(conn, state["id"], state, {
+            "type": "rules_mode", "rules_mode": action["rules_mode"],
+        })
     if state["status"] != "started":
         raise HTTPException(409, "Start the table before playing.")
     order = None
@@ -758,4 +984,32 @@ def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> d
         RNG.shuffle(order)
     if action["type"] == "push_stack":
         action = {**action, "stack_id": secrets.token_hex(8)}
+    if action["type"] == "spawn_token":
+        token_card = None
+        if action.get("card_id"):
+            row = conn.execute(
+                "SELECT id, name, img_url, orientation, type, supertype, might, energy, power, domains, text "
+                "FROM cards WHERE id = ? AND game = ?",
+                (action["card_id"], state["game"]),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "Token card not found in catalog.")
+            token_card = {
+                "id": row["id"],
+                "name": row["name"],
+                "img_url": row["img_url"],
+                "orientation": row["orientation"] or "portrait",
+                "type": row["type"] or "Token",
+                "supertype": row["supertype"] or "Token",
+                "might": row["might"],
+                "energy": row["energy"],
+                "power": row["power"],
+                "domains": json.loads(row["domains"]) if isinstance(row["domains"], str) and row["domains"] else [],
+                "text": row["text"] or "",
+            }
+        action = {
+            **action,
+            "token_card": token_card,
+            "instance_ids": [secrets.token_hex(16) for _ in range(action["count"])],
+        }
     return append(conn, state["id"], state, {"type": "played", "user_id": user_id, "action": action, "order": order})
