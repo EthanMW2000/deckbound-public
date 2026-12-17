@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct DecksView: View {
+    @Environment(AppState.self) private var state
     @Environment(Household.self) private var household
     @State private var newName = ""
     @State private var error: String?
@@ -11,27 +12,40 @@ struct DecksView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                PageHead(title: "Decks", sub: "\(household.decks.count) \(household.decks.count == 1 ? "deck" : "decks") built from the shared collection.")
+            VStack(alignment: .leading, spacing: 14) {
+                UtilityHeader(
+                    kicker: "DECKS",
+                    title: state.isHousehold ? "Decks" : "My decks",
+                    subtitle: "\(household.decks.count) \(household.decks.count == 1 ? "deck" : "decks") in \(state.isHousehold ? "the shared workspace" : "your workspace")."
+                )
                 HStack(spacing: 8) {
                     TextField("New deck name", text: $newName)
+                        .font(.subheadline)
                         .focused($naming).submitLabel(.done).onSubmit { Task { await create() } }
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(Theme.surface2, in: Capsule())
-                        .overlay(Capsule().strokeBorder(naming ? Theme.accent.opacity(0.55) : Theme.line))
-                    Button { Task { await create() } } label: { Label("Create", systemImage: "plus") }
-                        .buttonStyle(PrimaryButtonStyle())
-                        .disabled(creating || newName.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .background(Theme.bgDark, in: RoundedRectangle(cornerRadius: 8))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(naming ? Theme.accent : Theme.inputBorder))
+                    Button { Task { await create() } } label: {
+                        DeckLabel(title: "Create", icon: .add, iconSize: 15, spacing: 5)
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(creating || newName.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
-                Button { autobuilding = true } label: { Label("Build for me", systemImage: "sparkles") }.buttonStyle(PillButtonStyle())
+                Button { autobuilding = true } label: {
+                    DeckLabel(title: "Build for me", icon: .coach, iconSize: 15, spacing: 6)
+                }
+                .buttonStyle(PillButtonStyle())
                 ErrorText(error: error)
                 if household.decks.isEmpty { EmptyNote(text: "No decks yet. Name one above to start building.") }
-                LazyVGrid(columns: gridColumns, spacing: 18) {
+                LazyVGrid(columns: gridColumns, spacing: 14) {
                     ForEach(household.decks) { d in
                         NavigationLink(value: d.id) { DeckTile(deck: d) }.buttonStyle(.plain)
                     }
                 }
-            }.padding()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
         }
         .scrollDismissesKeyboard(.interactively)
         .page()
@@ -62,7 +76,7 @@ struct DecksView: View {
     }
 }
 
-/// Pick a Legend and a play style; the server fills a 40-card Idea deck from usable copies first.
+/// Pick a Legend and a play style; the server fills a 40-card Theory deck from usable copies first.
 struct BuildForMe: View {
     let onBuilt: (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -75,8 +89,8 @@ struct BuildForMe: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    Text("Fills a 40-card Idea deck from cards you have, then the best cards you'd need. Cards in your built decks stay put.")
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Fills a 40-card Theory deck from cards you have, then the best cards you'd need. Cards sleeved in Owned decks stay put.")
                         .font(.subheadline).foregroundStyle(Theme.muted)
                     VStack(alignment: .leading, spacing: 8) {
                         SectionLabel(text: "Legend")
@@ -94,8 +108,9 @@ struct BuildForMe: View {
                                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundStyle(Theme.muted)
                                 }
                                 .font(.subheadline.weight(.medium)).foregroundStyle(Theme.text)
-                                .padding(.horizontal, 13).padding(.vertical, 8)
-                                .background(Theme.surface2, in: Capsule()).overlay(Capsule().strokeBorder(Theme.line))
+                                .padding(.horizontal, 12).padding(.vertical, 8)
+                                .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.line2))
                             }
                             .disabled(legends.isEmpty)
                         }
@@ -106,12 +121,12 @@ struct BuildForMe: View {
                             ForEach(AutoStyle.allCases) { s in
                                 Button { style = s } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(s.label).font(.subheadline.weight(.semibold))
+                                        Text(s.label).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.text)
                                         Text(s.hint).font(.caption).foregroundStyle(Theme.muted)
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
-                                    .background(style == s ? Theme.accent.opacity(0.14) : Theme.surface, in: RoundedRectangle(cornerRadius: 12))
-                                    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(style == s ? Theme.accent.opacity(0.6) : Theme.line))
+                                    .background(style == s ? Theme.accent.opacity(0.14) : Theme.bgDark.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(style == s ? Theme.accent : Theme.line))
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityAddTraits(style == s ? .isSelected : [])
@@ -120,7 +135,8 @@ struct BuildForMe: View {
                     }
                     ErrorText(error: error)
                     Button { Task { await build() } } label: {
-                        Label(busy ? "Building…" : "Build deck", systemImage: "sparkles").frame(maxWidth: .infinity)
+                        DeckLabel(title: busy ? "Building…" : "Build deck", icon: .decks, iconSize: 15, spacing: 6)
+                            .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(PrimaryButtonStyle())
                     .disabled(legend.isEmpty || busy)
@@ -163,28 +179,48 @@ struct BuildForMe: View {
     }
 }
 
-/// Legend art (or a card back) with a dark fade, status chips on top and the name over the art.
+/// Legend art (or copper card back) with dark scrim, status chips on top, and serif deck title over the art.
 struct DeckTile: View {
+    @Environment(AppState.self) private var state
     let deck: DeckSummary
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            Group { if let l = deck.legend { CardImage(card: l) } else { CardBack() } }
-            LinearGradient(stops: [.init(color: .clear, location: 0.45), .init(color: Color(hex: 0x06070c).opacity(0.55), location: 0.68),
-                                   .init(color: Color(hex: 0x06070c).opacity(0.95), location: 1)], startPoint: .top, endPoint: .bottom)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            Group { if let l = deck.legend { CardImage(card: l, cornerRadius: 8) } else { CardBack() } }
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.42),
+                    .init(color: Color(hex: 0x151916).opacity(0.68), location: 0.68),
+                    .init(color: Color(hex: 0x151916).opacity(0.96), location: 1)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 3) {
-                Text(deck.name).font(.system(size: 16, weight: .bold)).foregroundStyle(.white).lineLimit(2)
-                    .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
-                Text("\(deck.ownerName ?? "Unassigned") · \(deck.count) cards" + (deck.missing > 0 ? " · missing \(deck.missing)" : ""))
-                    .font(.system(size: 12)).foregroundStyle(Color(hex: 0xc3c7d4)).lineLimit(2)
-            }.padding(11)
+                Text(deck.name)
+                    .font(Theme.serif(17, relativeTo: .headline))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(2)
+                    .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                Text((state.isHousehold ? "\(deck.ownerName ?? "Unassigned") · " : "") + "\(deck.count) cards" + (deck.missing > 0 ? " · missing \(deck.missing)" : ""))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Theme.muted)
+                    .lineLimit(2)
+            }.padding(10)
         }
         .overlay(alignment: .topLeading) {
             HStack(spacing: 4) {
-                if deck.status == .idea { Chip(text: "Idea", style: .onArt) }
-                Chip(text: deck.legal ? "Legal" : "Not legal yet", style: .onArt, color: deck.legal ? Theme.good : Theme.bad)
-            }.padding(7)
+                if deck.status == .idea {
+                    Chip(text: "Theory", style: .onArt)
+                } else if deck.status == .built, let verified = deck.collectionVerified {
+                    Chip(text: verified ? "Verified" : "Unverified", style: .onArt, color: verified ? Theme.good : Theme.bad)
+                }
+                if let legal = deck.legal {
+                    Chip(text: legal ? "Legal" : "Not legal yet", style: .onArt, color: legal ? Theme.good : Theme.bad)
+                }
+            }.padding(6)
         }
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line))
         .cardShadow()
     }
 }

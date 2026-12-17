@@ -9,16 +9,20 @@ struct DeckDetailView: View {
     @State private var view: Card?
     @State private var adding = false
     @State private var coaching = false
+    @State private var coachSession = CoachSession()
     @State private var error: String?
     @State private var savedNotes = ""
     @State private var savedName = ""
     @State private var confirmDelete = false
+    @State private var deleteError: String?
+    @State private var deleting = false
     @State private var suggestions: Suggestions?
 
     @State private var pendingSaves = 0
     @State private var lastSave: Task<Void, Never>?
     @State private var saveSeq = 0
     private var saving: Bool { pendingSaves > 0 }
+    private var canUseCoach: Bool { state.user?.canUseCoach == true }
 
     var body: some View {
         Group {
@@ -27,15 +31,18 @@ struct DeckDetailView: View {
                     VStack(alignment: .leading, spacing: 26) {
                         hero(deck)
                         HStack(spacing: 8) {
-                            Button { adding = true } label: { Label("Add cards", systemImage: "plus") }.buttonStyle(PrimaryButtonStyle())
-                            Button { coaching = true } label: { Label("Deck coach", systemImage: "sparkles") }.buttonStyle(PillButtonStyle())
+                            Button { adding = true } label: { DeckLabel(title: "Add cards", icon: .add, iconSize: 15, spacing: 6) }.buttonStyle(PrimaryButtonStyle())
+                            if canUseCoach {
+                                Button { coaching = true } label: { DeckLabel(title: "Deck coach", icon: .coach, iconSize: 15, spacing: 6) }.buttonStyle(PillButtonStyle())
+                                    .disabled(saving)
+                            }
                         }
                         ForEach(Zone.allCases, id: \.self) { zone in zoneList(deck, zone) }
                         if let sg = suggestions { suggestionPanel(sg) }
                         VStack(alignment: .leading, spacing: 10) {
                             SectionLabel(text: "Notes")
                             TextField("Game plan, matchups, cards to try…", text: Binding(
-                                get: { deck.notes }, set: { self.deck?.notes = $0 }), axis: .vertical)
+                                get: { deck.notes }, set: { if $0.unicodeScalars.count <= 4000 { self.deck?.notes = $0 } }), axis: .vertical)
                                 .lineLimit(4...)
                                 .onSubmit { Task { await save() } }
                                 .panel(radius: 14, padding: 12)
@@ -47,7 +54,8 @@ struct DeckDetailView: View {
                 .page()
                 .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { dismissKeyboard() } } }
                 .navigationTitle(deck.name).navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button { adding = true } label: { Label("Add cards", systemImage: "plus") } }
+                .customBackButton()
+                .toolbar { ToolbarItem(placement: .primaryAction) { Button { adding = true } label: { DeckLabel(title: "Add cards", icon: .add, iconSize: 15, spacing: 4) } } }
                 .sheet(isPresented: $adding) {
                     NavigationStack {
                         ScrollView { CardSearch { view = $0 }.padding() }
@@ -59,7 +67,25 @@ struct DeckDetailView: View {
                     }
                 }
                 .sheet(item: adding ? .constant(nil) : $view) { c in pickSheet(c) }
-                .sheet(isPresented: $coaching) { CoachView(deck: deck) }
+                .sheet(isPresented: $coaching) {
+                    if canUseCoach {
+                        CoachView(deck: deck, session: coachSession) { applied in
+                            let draftName = self.deck?.name
+                            let draftNotes = self.deck?.notes
+                            self.deck = applied
+                            if let draftName, draftName != savedName { self.deck?.name = draftName }
+                            if let draftNotes, draftNotes != savedNotes { self.deck?.notes = draftNotes }
+                            savedName = applied.name
+                            savedNotes = applied.notes
+                            Task { await loadSuggestions(); await household.refresh() }
+                        }
+                    }
+                }
+                .alert("Couldn’t delete deck", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(deleteError ?? "")
+                }
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).background(Backdrop())
             }
@@ -67,55 +93,124 @@ struct DeckDetailView: View {
         .task { await load() }
         .onDisappear {
             Task {
+                guard household.isCurrent else { return }
                 if let d = deck, d.notes != savedNotes || d.name != savedName { await save() }
                 await household.refresh()
             }
         }
     }
 
-    /// Name, owner, status and save state over the legend's blurred art; then the slots, numbers, curve and legality.
+    /// Utility-first deck summary: kicker + serif title, 3-col zone counts, sage-teal cost curve,
+    /// missing-copies callout, owner/status pickers, Legend/Champion slots, and legality.
     private func hero(_ deck: Deck) -> some View {
-        VStack(alignment: .leading, spacing: 18) {
-            TextField("Deck name", text: Binding(get: { deck.name }, set: { if $0.count <= 80 { self.deck?.name = $0 } }))
-                .font(.system(size: 26, weight: .bold))
-                .submitLabel(.done)
-                .onSubmit { Task { await save() } }
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    LogoMark(size: 22)
+                    Text("DECK · \(deck.game.uppercased())")
+                        .font(Theme.kickerFont(10))
+                        .tracking(0.8)
+                        .foregroundStyle(Theme.kicker)
+                    Spacer()
+                    saveState
+                }
+                TextField("Deck name", text: Binding(get: { deck.name }, set: { if $0.count <= 80 { self.deck?.name = $0 } }))
+                    .font(Theme.serif(28, relativeTo: .largeTitle))
+                    .foregroundStyle(Theme.text)
+                    .submitLabel(.done)
+                    .onSubmit { Task { await save() } }
+            }
+            .padding(.bottom, 8)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+
+            // 3-column zone counts (Main / Runes / Battlefields)
+            HStack(alignment: .top, spacing: 12) {
+                zoneStat(
+                    value: deck.game == CardGame.riftbound.rawValue ? "\(mainCount(deck)) / 40" : "\(mainCount(deck))",
+                    label: "Main",
+                    icon: .main
+                )
+                zoneStat(
+                    value: deck.game == CardGame.riftbound.rawValue ? "\(zoneCount(deck, .rune)) / 12" : "\(zoneCount(deck, .side))",
+                    label: deck.game == CardGame.riftbound.rawValue ? "Runes" : "Sideboard",
+                    icon: .runes
+                )
+                zoneStat(
+                    value: deck.game == CardGame.riftbound.rawValue ? "\(zoneCount(deck, .battlefield))" : money(deckValue(deck)),
+                    label: deck.game == CardGame.riftbound.rawValue ? "Battlefields" : "Value",
+                    icon: .battlefields
+                )
+            }
+            .padding(.bottom, 10)
+            .overlay(alignment: .bottom) { Rectangle().fill(Theme.line).frame(height: 1) }
+
+            EnergyCurve(counts: curve(deck))
+
+            // Missing copies callout (announced in text, not color alone)
+            if deck.missing > 0 {
+                let shortCards = shortCardCount(deck)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(deck.missing) \(deck.missing == 1 ? "copy" : "copies") missing")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(Theme.missingText)
+                    Text("\(shortCards) \(shortCards == 1 ? "card" : "cards") short in \(state.isHousehold ? "the household" : "your collection")")
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Theme.missingBg)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.missingBorder).frame(width: 3)
+                }
+            }
+
             HStack(spacing: 8) {
-                PillMenu(label: "Owner", selection: Binding(
-                    get: { deck.ownerId ?? "" },
-                    set: { v in Task { self.deck?.ownerId = v.isEmpty ? nil : v; await save(takeCards: true) } }),
-                         options: household.people.map { ($0.id, $0.displayName) } + [("", "Unassigned")])
-                .disabled(saving)
+                if state.isHousehold {
+                    PillMenu(label: "Owner", selection: Binding(
+                        get: { deck.ownerId ?? "" },
+                        set: { v in Task { self.deck?.ownerId = v.isEmpty ? nil : v; await save(ownerChanged: true) } }),
+                             options: household.people.map { ($0.id, $0.displayName) } + [("", "Shared")])
+                    .disabled(saving)
+                    .accessibilityIdentifier("deck-owner-picker")
+                }
                 if deck.status != nil {
-                PillMenu(label: "Deck status", selection: Binding(
-                    get: { (deck.status ?? .built).rawValue },
-                    set: { v in Task {
-                        guard let st = DeckStatus(rawValue: v), st != self.deck?.status else { return }
-                        self.deck?.status = st
-                        await save(status: st)
-                    } }),
-                         options: DeckStatus.allCases.map { ($0.rawValue, $0.title) })
-                .disabled(saving)
+                    PillMenu(label: "Deck status", selection: Binding(
+                        get: { (deck.status ?? .built).rawValue },
+                        set: { v in Task {
+                            guard let st = DeckStatus(rawValue: v), st != self.deck?.status else { return }
+                            self.deck?.status = st
+                            await save(status: st)
+                        } }),
+                             options: DeckStatus.allCases.map { ($0.rawValue, $0.title) })
+                    .disabled(saving)
                 }
                 Spacer(minLength: 0)
-                saveState
+                Text(money(deckValue(deck)))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                    .monospacedDigit()
             }
             if let st = deck.status {
-                Text(st == .built ? "Built: its sleeved cards are held for this deck." : "Idea: a list that holds no cards.")
-                    .font(.caption).foregroundStyle(Theme.muted)
+                VStack(alignment: .leading, spacing: 6) {
+                    if st == .built, let verified = deck.collectionVerified {
+                        Chip(text: verified ? "Collection verified" : "Not verified", style: verified ? .good : .bad)
+                    }
+                    Text(st == .built ? "Owned: limited to available collection copies; its sleeved cards are held." : "Theory: any catalog card, on the honor system; nothing is held.")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                }
             }
-            HStack(alignment: .top, spacing: 12) {
-                slot("Legend", deck.legend) { self.deck?.legend = nil }
-                slot("Champion", deck.champion) { self.deck?.champion = nil }
+            if deck.game == CardGame.riftbound.rawValue {
+                HStack(alignment: .top, spacing: 12) {
+                    slot("Legend", deck.legend) { self.deck?.legend = nil }
+                    slot("Champion", deck.champion) { self.deck?.champion = nil }
+                }
             }
-            HStack(alignment: .top, spacing: 24) {
-                kpi("\(mainCount(deck))", "Main deck")
-                kpi("\(deck.missing)", "Missing", color: deck.missing > 0 ? Theme.bad : Theme.good)
-                kpi(money(deck.value ?? deck.cards.reduce(0) { $0 + Double($1.qty) * ($1.card.price ?? 0) } + (deck.legend?.price ?? 0) + (deck.champion?.price ?? 0)), "Value")
-            }
-            EnergyCurve(counts: curve(deck))
             if deck.problems.isEmpty {
-                Label("Deck is legal", systemImage: "checkmark.seal.fill").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.good)
+                DeckLabel(title: "Deck is legal", icon: .owned, iconSize: 15, spacing: 6)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.good)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(deck.problems, id: \.self) { p in
@@ -127,24 +222,49 @@ struct DeckDetailView: View {
                 }
             }
             Button("Delete deck", role: .destructive) { confirmDelete = true }
+                .disabled(deleting)
                 .font(.subheadline).foregroundStyle(Theme.bad)
                 .confirmationDialog("Delete \(deck.name)? Cards sleeved in it go back to the binder.",
                                     isPresented: $confirmDelete, titleVisibility: .visible) {
                     Button("Delete", role: .destructive) { Task { await delete() } }
                 }
         }
-        .padding(18)
-        .background {
-            ZStack {
-                LinearGradient(colors: [Color(hex: 0x191c2a), Color(hex: 0x11131d)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                if let l = deck.legend {
-                    CardImage(card: l, fill: true).blur(radius: 40).saturation(1.5).opacity(0.38).scaleEffect(1.3)
-                }
-                LinearGradient(colors: [Theme.bg.opacity(0.2), Theme.bg.opacity(0.75)], startPoint: .leading, endPoint: .trailing)
+        .panel(radius: 12, padding: 14)
+    }
+
+    private func zoneStat(value: String, label: String, icon: DeckIcon) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(Theme.text)
+                .monospacedDigit()
+            HStack(spacing: 4) {
+                icon.image(size: 12).foregroundStyle(Theme.kicker)
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 22))
         }
-        .overlay(RoundedRectangle(cornerRadius: 22).strokeBorder(Theme.line))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func zoneCount(_ d: Deck, _ zone: Zone) -> Int {
+        d.cards.filter { $0.zone == zone }.reduce(0) { $0 + $1.qty }
+    }
+
+    private func shortCardCount(_ d: Deck) -> Int {
+        var names = Set(d.cards.filter { $0.have < need(d, $0.card.cleanName) }.map { $0.card.cleanName })
+        if let legend = d.legend, legend.owned < 1 {
+            names.insert(legend.cleanName)
+        }
+        if let champion = d.champion, champion.owned < need(d, champion.cleanName) {
+            names.insert(champion.cleanName)
+        }
+        return max(names.count, d.missing > 0 ? 1 : 0)
+    }
+
+    private func deckValue(_ d: Deck) -> Double {
+        d.value ?? d.cards.reduce(0) { $0 + Double($1.qty) * ($1.card.price ?? 0) } + (d.legend?.price ?? 0) + (d.champion?.price ?? 0)
     }
 
     private var saveState: some View {
@@ -176,23 +296,30 @@ struct DeckDetailView: View {
         let n = lines.reduce(0) { $0 + $1.qty } + (zone == .main && deck.champion != nil ? 1 : 0)
         if !lines.isEmpty || zone == .main {
             VStack(alignment: .leading, spacing: 6) {
-                SectionLabel(text: zone.title, count: n)
+                SectionLabel(text: zone.title, count: n, trailing: "Owned / needed")
                 if lines.isEmpty {
                     Text("Empty").font(.footnote).foregroundStyle(Theme.faint).padding(10).frame(maxWidth: .infinity, alignment: .leading)
-                        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.line, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
                 }
                 ForEach(lines, id: \.card.id) { l in
-                    let short = l.have < need(deck, l.card.cleanName)
+                    let needed = need(deck, l.card.cleanName)
+                    let short = l.have < needed
                     DeckLineRow(card: l.card, qty: l.qty, onView: { view = l.card }, chips: {
-                        Chip(text: "own \(l.have)", style: short ? .bad : .good)
+                        Text("\(l.have) / \(needed)")
+                            .font(.caption.weight(short ? .bold : .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(short ? Theme.warn : Theme.muted)
                         if l.sleeved > 0 { Chip(text: "in deck \(l.sleeved)") }
                         if short && l.reserved > 0 { Chip(text: "\(l.reserved) in other decks") }
+                        if short, let f = l.friends.first {
+                            Chip(text: "\(f.name) has \(f.qty)" + (l.friends.count > 1 ? " +\(l.friends.count - 1)" : ""), style: .good)
+                        }
                     }) {
-                        IconButton(systemName: "minus", label: "Remove one \(l.card.name)") { Task { await bump(l.card, zone, -1) } }
-                        IconButton(systemName: "plus", label: "Add one \(l.card.name)") { Task { await bump(l.card, zone, 1) } }
+                        IconButton(icon: .remove, label: "Remove one \(l.card.name)") { Task { await bump(l.card, zone, -1) } }
+                        IconButton(icon: .add, label: "Add one \(l.card.name)") { Task { await bump(l.card, zone, 1) } }
                         if zone == .main {
                             Button("side") { Task { await toSide(l.card) } }
-                                .font(.caption).foregroundStyle(Color(hex: 0xc3c7d4)).buttonStyle(.plain)
+                                .font(.caption).foregroundStyle(Theme.muted).buttonStyle(.plain)
                                 .accessibilityLabel("Move one \(l.card.name) to the sideboard")
                         }
                     }
@@ -252,9 +379,11 @@ struct DeckDetailView: View {
                 Chip(text: p.have > 0 ? "own \(p.have)" : "to buy", style: p.have > 0 ? .good : .bad)
                 if p.inDeck > 0 { Chip(text: "\(p.inDeck) in deck") }
             }) {
-                IconButton(systemName: "plus", label: "Add \(p.card.name)") {
-                    Task {
-                        if p.card.type == "Legend" { deck?.legend = p.card; await save() } else { await bump(p.card, Zone.defaultFor(p.card), 1) }
+                if p.canAdd ?? true {
+                    IconButton(icon: .add, label: "Add \(p.card.name)") {
+                        Task {
+                            if p.card.type == "Legend" { deck?.legend = p.card; await save() } else { await bump(p.card, Zone.defaultFor(p.card), 1) }
+                        }
                     }
                 }
             }
@@ -267,8 +396,9 @@ struct DeckDetailView: View {
     private func pickSheet(_ c: Card) -> some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    CardImage(card: c).frame(maxHeight: 340).frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: 14) {
+                    UtilityHeader(kicker: "\(c.setName.uppercased()) #\(c.collectorNumber)", title: c.name)
+                    CardArtGlowStage(card: c)
                     CardFacts(card: c)
                     if let d = deck {
                         let lines = d.cards.filter { $0.card.cleanName == c.cleanName }
@@ -283,6 +413,7 @@ struct DeckDetailView: View {
                             }
                         }
                     }
+                    FriendsHaveSection(card: c)
                     if c.type == "Legend" {
                         Button("Make Legend") { Task { deck?.legend = c; await save(); view = nil } }.buttonStyle(PrimaryButtonStyle())
                     } else {
@@ -341,70 +472,156 @@ struct DeckDetailView: View {
         await save()
     }
 
-    private func save(takeCards: Bool = false, status: DeckStatus? = nil) async {
+    private func save(ownerChanged: Bool = false, status: DeckStatus? = nil) async {
         guard var d = deck else { return }
         if d.name.trimmingCharacters(in: .whitespaces).isEmpty { d.name = savedName; deck?.name = savedName }
         // Saves go out one at a time in the order they were made, so an older snapshot never lands after a newer one.
-        let body = DeckIn(d, takeCards: takeCards, status: status)
+        let body = DeckIn(d, status: status)
         let previous = lastSave
         saveSeq += 1
         let seq = saveSeq
         let mine = Task { @MainActor in
             await previous?.value
+            guard household.isCurrent else { return }
             do {
                 let saved: Deck = try await API.shared.put("decks/\(d.id)", body)
                 // A newer save is queued with later local edits; only the last response replaces the deck.
                 guard seq == saveSeq else { return }
                 deck = saved
                 savedNotes = saved.notes; savedName = saved.name; error = nil
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                self.error = error.localizedDescription
+                guard seq == saveSeq, let fresh: Deck = try? await API.shared.get("decks/\(d.id)") else { return }
+                let draftName = deck?.name ?? fresh.name
+                let draftNotes = deck?.notes ?? fresh.notes
+                deck = fresh
+                deck?.name = draftName
+                deck?.notes = draftNotes
+                savedNotes = fresh.notes; savedName = fresh.name
+            }
         }
         lastSave = mine
         pendingSaves += 1
         defer { pendingSaves -= 1 }
         await mine.value
-        guard error == nil else { return }
+        guard household.isCurrent, error == nil else { return }
         // An owner change also moves the deck's cards; the PUT returns the updated deck, the deck list changes too.
-        if takeCards || status != nil { await household.refresh() }
+        if ownerChanged || status != nil { await household.refresh() }
         await loadSuggestions()
     }
 
     private func delete() async {
-        guard let d = deck else { return }
-        try? await API.shared.delete("decks/\(d.id)")
-        await household.refresh()
-        dismiss()
+        guard let d = deck, household.isCurrent, !deleting else { return }
+        deleting = true
+        defer { deleting = false }
+        do {
+            try await API.shared.delete("decks/\(d.id)")
+            await household.refresh()
+            if household.isCurrent { dismiss() }
+        } catch is CancellationError {
+        } catch {
+            deleteError = error.localizedDescription
+        }
+    }
+}
+
+@MainActor @Observable
+final class CoachSession {
+    struct Proposal {
+        let revision: String
+        let changes: [CoachChange]
+        var applied = false
+        var error: String?
+    }
+
+    var turns: [Turn] = []
+    var proposals: [Int: Proposal] = [:]
+    var draft = ""
+    var busy = false
+    var applying = false
+    var error: String?
+
+    func reset() {
+        guard !busy, !applying else { return }
+        turns = []
+        proposals = [:]
+        draft = ""
+        error = nil
+    }
+
+    func ask(deckId: String, message: String) async {
+        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty, !busy, !applying else { return }
+        busy = true
+        error = nil
+        draft = ""
+        let history = turns
+        turns.append(Turn(role: "user", content: m))
+        do {
+            let r: CoachOut = try await API.shared.post("decks/\(deckId)/coach", CoachIn(message: m, history: Array(history.suffix(30))), timeout: 150)
+            if let revision = r.revision, let changes = r.changes, !changes.isEmpty {
+                proposals[turns.count] = Proposal(revision: revision, changes: changes)
+            }
+            turns.append(Turn(role: "assistant", content: r.reply))
+        } catch {
+            self.error = error.localizedDescription
+            turns = history
+            draft = m
+        }
+        busy = false
+    }
+
+    func apply(deckId: String, turn: Int, onApplied: (Deck) -> Void) async {
+        guard !busy, !applying, var proposal = proposals[turn], !proposal.applied else { return }
+        applying = true
+        defer { applying = false }
+        proposal.error = nil
+        proposals[turn] = proposal
+        do {
+            let result: CoachApplyOut = try await API.shared.post("decks/\(deckId)/coach/apply", CoachApplyIn(
+                revision: proposal.revision, changes: proposal.changes))
+            onApplied(result.deck)
+            proposal.applied = true
+        } catch {
+            proposal.error = error.localizedDescription
+        }
+        proposals[turn] = proposal
     }
 }
 
 struct CoachView: View {
     let deck: Deck
+    @Bindable var session: CoachSession
+    let onApplied: (Deck) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var turns: [Turn] = []
-    @State private var text = ""
-    @State private var busy = false
-    @State private var error: String?
     private let starters = ["What are this deck's weaknesses?", "Suggest swaps from cards we own",
                             "How should I mulligan?", "Fill the deck to 40 with cards we own"]
+    private var canSend: Bool {
+        !session.busy && !session.applying && !session.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        if turns.isEmpty {
-                            Text("Ask Claude about this list. It knows what you both own.").font(.subheadline).foregroundStyle(Theme.muted)
+                        if session.turns.isEmpty {
+                            Text("Ask Claude about this list and the cards in your workspace. Review suggested changes before applying them.")
+                                .font(.subheadline).foregroundStyle(Theme.muted)
                             ForEach(starters, id: \.self) { s in
-                                Button { Task { await ask(s) } } label: {
+                                Button { Task { await session.ask(deckId: deck.id, message: s) } } label: {
                                     Text(s).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14).padding(.vertical, 11)
                                         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 12))
                                         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.line))
                                 }.buttonStyle(.plain)
                             }
                         }
-                        ForEach(Array(turns.enumerated()), id: \.offset) { _, t in
-                            Text((try? AttributedString(markdown: t.content,
-                                                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(t.content))
+                        ForEach(Array(session.turns.enumerated()), id: \.offset) { i, t in
+                            VStack(alignment: .leading, spacing: 10) {
+                                if t.role == "user" { Text(t.content) }
+                                else { CoachMarkdown(text: t.content) }
+                                if let proposal = session.proposals[i] { proposalPanel(proposal, turn: i) }
+                            }
                                 .font(.subheadline)
                                 .padding(.horizontal, 14).padding(.vertical, 11)
                                 .foregroundStyle(t.role == "user" ? Theme.accentInk : Theme.text)
@@ -414,45 +631,147 @@ struct CoachView: View {
                                 .frame(maxWidth: 300, alignment: t.role == "user" ? .trailing : .leading)
                                 .frame(maxWidth: .infinity, alignment: t.role == "user" ? .trailing : .leading)
                         }
-                        if busy { ProgressView("Thinking…") }
-                        ErrorText(error: error)
+                        if session.busy { ProgressView("Thinking…") }
+                        ErrorText(error: session.error)
                         Color.clear.frame(height: 1).id("end")
                     }.padding()
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .page()
-                .onChange(of: turns.count) { withAnimation { proxy.scrollTo("end") } }
+                .onAppear {
+                    if !session.turns.isEmpty { proxy.scrollTo("end") }
+                }
+                .onChange(of: session.turns.count) { withAnimation { proxy.scrollTo("end") } }
             }
             .safeAreaInset(edge: .bottom) {
-                HStack {
-                    TextField("Ask about \(deck.name)", text: $text, axis: .vertical)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(Theme.surface2, in: Capsule())
-                        .overlay(Capsule().strokeBorder(Theme.line))
-                    Button("Ask") { Task { await ask(text) } }.buttonStyle(PrimaryButtonStyle()).disabled(busy || text.isEmpty)
-                }.padding().background(.ultraThinMaterial)
+                HStack(alignment: .bottom, spacing: 6) {
+                    TextField("Message", text: $session.draft, axis: .vertical)
+                        .lineLimit(1...5)
+                        .font(.body)
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                        .padding(.vertical, 9)
+                    Button { Task { await session.ask(deckId: deck.id, message: session.draft) } } label: {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundStyle(canSend ? Theme.accentInk : Theme.faint)
+                            .frame(width: 30, height: 30)
+                            .background(canSend ? AnyShapeStyle(Theme.gold) : AnyShapeStyle(Theme.surface3), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .accessibilityLabel("Send")
+                    .padding(.trailing, 5)
+                    .padding(.bottom, 5)
+                }
+                .background(Theme.surface2, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.line2))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Theme.bg.opacity(0.96))
+                .overlay(alignment: .top) { Rectangle().fill(Theme.line).frame(height: 1) }
             }
             .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { dismissKeyboard() } } }
             .navigationTitle("Deck coach").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                if !session.turns.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("New chat") { session.reset() }.disabled(session.busy || session.applying)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }.disabled(session.applying)
+                }
+            }
+        }
+        .interactiveDismissDisabled(session.applying)
+    }
+
+    private func proposalPanel(_ proposal: CoachSession.Proposal, turn: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider()
+            Text("Proposed deck changes").font(.headline)
+            ForEach(proposal.changes.indices, id: \.self) { index in
+                let change = proposal.changes[index]
+                VStack(alignment: .leading, spacing: 4) {
+                    if let remove = change.remove { changeRow(remove, adding: false) }
+                    if let add = change.add { changeRow(add, adding: true) }
+                }
+            }
+            if proposal.applied {
+                Chip(text: "Applied", style: .good)
+            } else {
+                Button(proposal.changes.count == 1 ? "Apply" : "Apply all") {
+                    Task { await session.apply(deckId: deck.id, turn: turn, onApplied: onApplied) }
+                }.buttonStyle(PrimaryButtonStyle())
+            }
+            ErrorText(error: proposal.error)
+        }
+        .disabled(session.busy || session.applying)
+    }
+
+    private func changeRow(_ line: CoachChange.Line, adding: Bool) -> some View {
+        Text("\(adding ? "+" : "−")\(line.qty) × \(line.name) · \(line.zone.title)")
+            .foregroundStyle(adding ? Theme.good : Theme.bad)
+    }
+}
+
+private struct CoachMarkdown: View {
+    private struct Block {
+        let intent: PresentationIntent?
+        var content = AttributedString()
+
+        var kind: PresentationIntent.Kind? { intent?.components.first?.kind }
+        var listPrefix: String? {
+            guard let components = intent?.components else { return nil }
+            for (index, component) in components.enumerated() {
+                if case .listItem(let ordinal) = component.kind {
+                    if case .orderedList? = components.dropFirst(index + 1).first?.kind { return "\(ordinal)." }
+                    return "•"
+                }
+            }
+            return nil
         }
     }
 
-    private func ask(_ message: String) async {
-        let m = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !m.isEmpty, !busy else { return }
-        busy = true; error = nil; text = ""
-        let history = turns
-        turns.append(Turn(role: "user", content: m))
-        do {
-            let r: CoachOut = try await API.shared.post("decks/\(deck.id)/coach", CoachIn(message: m, history: Array(history.suffix(30))), timeout: 150)
-            turns.append(Turn(role: "assistant", content: r.reply))
-        } catch {
-            self.error = error.localizedDescription
-            turns = history
-            text = m
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block.kind {
+                case .header(let level):
+                    Text(block.content).font(level <= 2 ? .headline : .subheadline.bold())
+                case .codeBlock:
+                    Text(block.content).font(.system(.footnote, design: .monospaced))
+                case .thematicBreak:
+                    Divider()
+                default:
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        if let prefix = block.listPrefix { Text(prefix).accessibilityHidden(true) }
+                        Text(block.content)
+                    }
+                }
+            }
         }
-        busy = false
+    }
+
+    private var blocks: [Block] {
+        let parsed = (try? AttributedString(markdown: text)) ?? AttributedString(text)
+        var result: [Block] = []
+        for run in parsed.runs where run.imageURL == nil {
+            let intent = run.presentationIntent
+            var content = AttributedString(parsed[run.range])
+            if let link = run.link, !["http", "https"].contains(link.scheme?.lowercased() ?? "") {
+                content.link = nil
+            }
+            if let last = result.indices.last, result[last].intent == intent {
+                result[last].content += content
+            } else {
+                result.append(Block(intent: intent, content: content))
+            }
+        }
+        return result
     }
 }
 
@@ -461,17 +780,20 @@ struct EnergyCurve: View {
     var body: some View {
         let top = max(1, counts.max() ?? 1)
         VStack(alignment: .leading, spacing: 6) {
-            SectionLabel(text: "Energy curve")
+            SectionLabel(text: "Cost curve")
             HStack(alignment: .bottom, spacing: 6) {
                 ForEach(counts.indices, id: \.self) { i in
-                    VStack(spacing: 3) {
-                        Text(counts[i] > 0 ? "\(counts[i])" : " ").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                        UnevenRoundedRectangle(topLeadingRadius: 6, bottomLeadingRadius: 2, bottomTrailingRadius: 2, topTrailingRadius: 6)
-                            .fill(counts[i] > 0
-                                  ? AnyShapeStyle(LinearGradient(colors: [Theme.accent2, Theme.accent.opacity(0.55)], startPoint: .top, endPoint: .bottom))
-                                  : AnyShapeStyle(Theme.surface3))
+                    VStack(spacing: 4) {
+                        Text(counts[i] > 0 ? "\(counts[i])" : " ")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Theme.muted)
+                            .monospacedDigit()
+                        UnevenRoundedRectangle(topLeadingRadius: 3, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 3)
+                            .fill(counts[i] > 0 ? Theme.curveBar : Theme.surface3)
                             .frame(height: max(3, 64 * CGFloat(counts[i]) / CGFloat(top)))
-                        Text(i == 7 ? "7+" : "\(i)").font(.system(size: 11)).foregroundStyle(Theme.muted)
+                        Text(i == counts.count - 1 ? "\(i)+" : "\(i)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Theme.muted)
                     }.frame(maxWidth: .infinity)
                 }
             }
@@ -544,20 +866,22 @@ struct FlowLayout: Layout {
         rows(proposal.width ?? .infinity, subviews).size
     }
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        for (i, p) in rows(bounds.width, subviews).points.enumerated() {
-            subviews[i].place(at: CGPoint(x: bounds.minX + p.x, y: bounds.minY + p.y), proposal: .unspecified)
+        for (i, item) in rows(bounds.width, subviews).items.enumerated() {
+            subviews[i].place(at: CGPoint(x: bounds.minX + item.point.x, y: bounds.minY + item.point.y), proposal: item.proposal)
         }
     }
-    private func rows(_ width: CGFloat, _ subviews: Subviews) -> (size: CGSize, points: [CGPoint]) {
+    private func rows(_ width: CGFloat, _ subviews: Subviews) -> (size: CGSize, items: [(point: CGPoint, proposal: ProposedViewSize)]) {
         var x: CGFloat = 0, y: CGFloat = 0, rowH: CGFloat = 0, maxX: CGFloat = 0
-        var points: [CGPoint] = []
+        var items: [(CGPoint, ProposedViewSize)] = []
         for v in subviews {
-            let s = v.sizeThatFits(.unspecified)
+            let ideal = v.sizeThatFits(.unspecified)
+            let proposal = ideal.width > width ? ProposedViewSize(width: width, height: nil) : .unspecified
+            let s = ideal.width > width ? v.sizeThatFits(proposal) : ideal
             if x > 0 && x + s.width > width { x = 0; y += rowH + spacing; rowH = 0 }
-            points.append(CGPoint(x: x, y: y))
+            items.append((CGPoint(x: x, y: y), proposal))
             x += s.width + spacing; rowH = max(rowH, s.height); maxX = max(maxX, x - spacing)
         }
-        return (CGSize(width: maxX, height: y + rowH), points)
+        return (CGSize(width: maxX, height: y + rowH), items)
     }
 }
 

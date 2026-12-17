@@ -1,4 +1,4 @@
-import type { Guide } from "./types";
+import type { AdminWorkspace, Game, Guide, Invite } from "./types";
 
 const TOKEN_KEY = "deckbound.token";
 
@@ -11,7 +11,9 @@ export const token = {
   set: (t: string | null) => (t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY)),
 };
 
-export async function api<T>(path: string, opts: { method?: string; body?: unknown; query?: Record<string, unknown> } = {}): Promise<T> {
+type ApiQuery = { game?: Game } & Record<string, unknown>;
+
+export async function api<T>(path: string, opts: { method?: string; body?: unknown; query?: ApiQuery } = {}): Promise<T> {
   const q = opts.query
     ? "?" + new URLSearchParams(Object.entries(opts.query).filter(([, v]) => v !== "" && v !== undefined && v !== null && v !== false)
         .map(([k, v]) => [k, String(v)])).toString()
@@ -43,4 +45,25 @@ let guideReq: Promise<Guide> | null = null;
 export function loadGuide(): Promise<Guide> {
   guideReq ??= api<Guide>("/guide").catch((e) => { guideReq = null; throw e; });
   return guideReq;
+}
+
+export function clearGuide() {
+  guideReq = null;
+}
+
+export const adminWorkspaces = {
+  list: () => api<AdminWorkspace[]>("/admin/workspaces"),
+  setCoach: (id: string, enabled: boolean) => api<AdminWorkspace>(
+    `/admin/workspaces/${id}`, { method: "PATCH", body: { ai_coach_enabled: enabled } }),
+};
+
+export function invites(siteAdmin: boolean) {
+  const path = siteAdmin ? "/admin/invites" : "/workspace/invites";
+  return {
+    list: () => api<Invite[]>(path),
+    create: (label: string, kind: "personal" | "new_household") => api<Invite & { code: string }>(
+      path, { method: "POST", body: siteAdmin ? { label, workspace_kind: kind } : { label } },
+    ),
+    revoke: (id: string) => api(`${path}/${id}`, { method: "DELETE" }),
+  };
 }

@@ -1,5 +1,12 @@
 import Foundation
 
+enum CardGame: String, CaseIterable, Identifiable {
+    case riftbound, magic
+
+    var id: String { rawValue }
+    var title: String { self == .riftbound ? "Riftbound" : "Magic" }
+}
+
 struct Card: Codable, Identifiable, Hashable {
     let id: String
     let game: String
@@ -23,9 +30,22 @@ struct Card: Codable, Identifiable, Hashable {
     let orientation: String
     let price: Double?
     let priceFoil: Double?
+    let priceEtched: Double?
+    let extra: PrintingDetails?
     let owned: Int
 
+    struct PrintingDetails: Codable, Hashable { let collectorNumber: String? }
+
     var imageURL: URL? { URL(string: imgUrl) }
+    var collectorNumber: String { extra?.collectorNumber ?? num.map(String.init) ?? "?" }
+    var printingLabel: String { "\(setCode.uppercased()) #\(collectorNumber)" }
+    func price(for finish: String) -> Double? {
+        switch finish {
+        case "foil": return priceFoil ?? price
+        case "etched": return priceEtched ?? priceFoil ?? price
+        default: return price ?? priceFoil ?? priceEtched
+        }
+    }
     var isChampionUnit: Bool { type == "Unit" && supertype == "Champion" }
     /// Card text with Riot's `:rb_might:`-style symbols spelled out.
     var readableText: String {
@@ -43,6 +63,26 @@ struct Me: Codable {
     let userId: String
     let username: String
     let displayName: String
+    var id: String? = nil
+    var isAdmin: Bool? = nil
+    var workspace: Workspace? = nil
+    var capabilities: Capabilities? = nil
+
+    var isHousehold: Bool { (workspace?.kind ?? "household") == "household" }
+    var canUseCoach: Bool { capabilities?.aiCoach != false }
+}
+
+struct Workspace: Codable {
+    let id: String
+    let name: String
+    let kind: String
+    let memberCount: Int
+}
+
+struct Capabilities: Codable {
+    let aiCoach: Bool
+    let catalogSync: Bool
+    let manageInvites: Bool
 }
 
 struct SessionOut: Codable {
@@ -84,17 +124,26 @@ enum Zone: String, Codable, CaseIterable {
     }
 }
 
+/// Spare binder copies another workspace on the server holds.
+struct FriendHave: Codable, Hashable {
+    let name: String
+    let qty: Int
+}
+
 struct DeckLine: Codable, Hashable {
     let card: Card
     let zone: Zone
     var qty: Int
     let have: Int
     let sleeved: Int
-    /// Copies sleeved in other built decks; 0 from servers older than PR #8.
+    /// Copies sleeved in other Owned decks; 0 from servers older than PR #8.
     var reserved = 0
+    /// Friends with spare copies, only for cards the deck is short on; empty from older servers.
+    var friends: [FriendHave] = []
 
-    init(card: Card, zone: Zone, qty: Int, have: Int, sleeved: Int, reserved: Int = 0) {
+    init(card: Card, zone: Zone, qty: Int, have: Int, sleeved: Int, reserved: Int = 0, friends: [FriendHave] = []) {
         self.card = card; self.zone = zone; self.qty = qty; self.have = have; self.sleeved = sleeved; self.reserved = reserved
+        self.friends = friends
     }
 
     init(from decoder: Decoder) throws {
@@ -105,13 +154,14 @@ struct DeckLine: Codable, Hashable {
         have = try c.decode(Int.self, forKey: .have)
         sleeved = try c.decode(Int.self, forKey: .sleeved)
         reserved = try c.decodeIfPresent(Int.self, forKey: .reserved) ?? 0
+        friends = try c.decodeIfPresent([FriendHave].self, forKey: .friends) ?? []
     }
 }
 
-/// Built decks hold their sleeved copies; Idea decks are lists that reserve nothing.
+/// Owned decks are collection-enforced and hold their sleeved copies; Theory decks are honor-system lists.
 enum DeckStatus: String, Codable, CaseIterable {
     case built, idea
-    var title: String { self == .built ? "Built" : "Idea" }
+    var title: String { self == .built ? "Owned" : "Theory" }
 }
 
 struct Problem: Codable, Hashable {
@@ -130,6 +180,8 @@ struct Deck: Codable, Identifiable {
     var notes: String
     /// nil from servers older than PR #8.
     var status: DeckStatus?
+    /// Live collection check for Owned decks; nil from servers before owned/theory decks.
+    let collectionVerified: Bool?
     var cards: [DeckLine]
     let problems: [Problem]
     let missing: Int
@@ -146,7 +198,8 @@ struct DeckSummary: Codable, Identifiable, Hashable {
     let ownerName: String?
     let legend: Card?
     let status: DeckStatus?
-    let legal: Bool
+    let collectionVerified: Bool?
+    let legal: Bool?
     let count: Int
     let missing: Int
     let updatedAt: String
@@ -176,13 +229,12 @@ struct Turn: Codable, Hashable {
 
 struct LoginIn: Encodable { let username: String; let password: String }
 struct SignupIn: Encodable { let username: String; let displayName: String; let password: String; let signupCode: String }
-/// `unassigned: true` adds the copies to the binder with no owner; otherwise a nil `ownerId` means the signed-in user.
-struct CopyIn: Encodable { let cardId: String; let finish: String; let ownerId: String?; let deckId: String?; let qty: Int; var unassigned = false }
-/// `unowned: true` clears the owner, leaving the copies unassigned.
-struct MoveIn: Encodable { let qty: Int; let ownerId: String?; let deckId: String?; let toBinder: Bool; var unowned = false }
+struct InviteIn: Encodable { let label: String; let workspaceKind: String? }
+struct InviteCreated: Decodable { let code: String }
+struct CopyIn: Encodable { let cardId: String; let finish: String; let deckId: String?; let qty: Int; var unassigned = true }
+struct MoveIn: Encodable { let qty: Int; let deckId: String?; let toBinder: Bool }
 struct DeckEntry: Encodable { let cardId: String; let zone: Zone; let qty: Int }
 /// A nil `ownerId` is sent as `owner_id: null` (an unassigned deck), not left out.
-/// `takeCards` moves the deck's sleeved copies to the new owner; set it only when the owner is changed.
 /// `status` is sent only when it changes; left out, the server keeps it.
 struct DeckIn: Encodable {
     let name: String
@@ -191,17 +243,15 @@ struct DeckIn: Encodable {
     let championId: String?
     let notes: String
     let cards: [DeckEntry]
-    var takeCards = false
     var status: DeckStatus?
 
-    init(_ d: Deck, takeCards: Bool = false, status: DeckStatus? = nil) {
+    init(_ d: Deck, status: DeckStatus? = nil) {
         name = d.name; ownerId = d.ownerId; legendId = d.legend?.id; championId = d.champion?.id; notes = d.notes
         cards = d.cards.map { DeckEntry(cardId: $0.card.id, zone: $0.zone, qty: $0.qty) }
-        self.takeCards = takeCards
         self.status = status
     }
 
-    private enum CodingKeys: String, CodingKey { case name, ownerId, legendId, championId, notes, cards, takeCards, status }
+    private enum CodingKeys: String, CodingKey { case name, ownerId, legendId, championId, notes, cards, status }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -211,7 +261,6 @@ struct DeckIn: Encodable {
         try c.encode(championId, forKey: .championId)
         try c.encode(notes, forKey: .notes)
         try c.encode(cards, forKey: .cards)
-        try c.encode(takeCards, forKey: .takeCards)
         try c.encodeIfPresent(status, forKey: .status)
     }
 }
@@ -248,7 +297,36 @@ enum AutoStyle: String, Encodable, CaseIterable, Identifiable {
 
 struct AutoBuildIn: Encodable { let legendId: String; let style: AutoStyle }
 struct CoachIn: Encodable { let message: String; let history: [Turn] }
-struct CoachOut: Decodable { let reply: String }
+struct CoachOut: Decodable {
+    let reply: String
+    let revision: String?
+    let changes: [CoachChange]?
+}
+
+struct CoachChange: Codable {
+    enum Operation: String, Codable { case add, remove, swap }
+
+    struct Line: Codable {
+        let cardId: String
+        let zone: Zone
+        let qty: Int
+        let name: String
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(cardId, forKey: .cardId)
+            try c.encode(zone, forKey: .zone)
+            try c.encode(qty, forKey: .qty)
+        }
+    }
+
+    let op: Operation
+    let add: Line?
+    let remove: Line?
+}
+
+struct CoachApplyIn: Encodable { let revision: String; let changes: [CoachChange] }
+struct CoachApplyOut: Decodable { let deck: Deck }
 
 func money(_ v: Double?) -> String { v.map { String(format: "$%.2f", $0) } ?? "—" }
 
@@ -258,6 +336,8 @@ struct Pick: Codable, Hashable {
     let reasons: [String]
     let have: Int
     let inDeck: Int
+    /// nil from servers before owned/theory deck suggestions.
+    let canAdd: Bool?
     let playRate: Double?
 }
 

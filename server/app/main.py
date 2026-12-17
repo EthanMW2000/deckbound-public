@@ -10,31 +10,50 @@ import os
 import re
 import secrets
 import sqlite3
+import string
 import time
+import unicodedata
 import uuid
 from collections import defaultdict, deque
 from collections.abc import Iterator
-from contextlib import asynccontextmanager, contextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, closing, contextmanager, suppress
+from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import quote
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import (
+    ai,
+    autobuild,
+    card_images,
+    catalog,
+    features,
+    meta,
+    oidc,
+    riftbound_kb,
+    rules_riftbound,
+    scryfall,
+    synergy,
+    table_routes,
+    tabletop,
+)
+from .games import GAMES, Game
 
 UTC = timezone.utc
-from typing import Literal
-
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
-
-from . import ai, autobuild, catalog, meta, riftbound_kb, rules_riftbound, synergy
-
 DB_PATH = os.environ.get("DECKBOUND_DB", "/data/deckbound.db")
 SESSION_DAYS = 180
 SYNC_HOURS = int(os.environ.get("CATALOG_SYNC_HOURS", "24"))
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 log = logging.getLogger("deckbound-api")
-
-Game = Literal["riftbound"]
-Zone = Literal["main", "rune", "battlefield", "side"]
+image_origin: ContextVar[str] = ContextVar("image_origin", default="")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -42,6 +61,35 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    is_admin INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('household', 'personal')),
+    ai_coach_enabled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspace_members (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role TEXT NOT NULL DEFAULT 'member',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS workspace_members_user ON workspace_members(user_id);
+CREATE TABLE IF NOT EXISTS invites (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    label TEXT,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE,
+    workspace_kind TEXT NOT NULL DEFAULT 'personal' CHECK(workspace_kind IN ('household', 'personal')),
+    max_uses INTEGER NOT NULL DEFAULT 1,
+    uses INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    revoked_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -74,7 +122,9 @@ CREATE TABLE IF NOT EXISTS cards (
     variant TEXT NOT NULL DEFAULT '',
     finishes TEXT NOT NULL DEFAULT '[]',
     orientation TEXT NOT NULL DEFAULT 'portrait',
-    tcg_id TEXT NOT NULL DEFAULT ''
+    tcg_id TEXT NOT NULL DEFAULT '',
+    extra TEXT NOT NULL DEFAULT '{}',
+    search_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS cards_name ON cards(game, clean_name);
 CREATE TABLE IF NOT EXISTS prices (
@@ -89,9 +139,11 @@ CREATE TABLE IF NOT EXISTS decks (
     legend_id TEXT REFERENCES cards(id),
     champion_id TEXT REFERENCES cards(id),
     notes TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'built',  -- built: sleeved copies are reserved; idea: a list that reserves nothing
+    status TEXT NOT NULL DEFAULT 'idea',  -- built (Owned): collection-enforced, sleeved copies reserved; idea (Theory): reserves nothing
+    format TEXT NOT NULL DEFAULT 'standard',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS deck_cards (
     deck_id TEXT NOT NULL REFERENCES decks(id) ON DELETE CASCADE,
@@ -105,12 +157,13 @@ CREATE TABLE IF NOT EXISTS copies (
     id TEXT PRIMARY KEY,
     card_id TEXT NOT NULL REFERENCES cards(id),
     finish TEXT NOT NULL DEFAULT 'normal',
-    owner_id TEXT REFERENCES users(id),  -- NULL: in the binder, not anyone's yet
+    owner_id TEXT REFERENCES users(id),  -- derived from Owned decks; NULL for unclaimed binder stock
     deck_id TEXT REFERENCES decks(id) ON DELETE SET NULL,
     qty INTEGER NOT NULL CHECK (qty > 0),
     notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS copies_card ON copies(card_id);
 CREATE TABLE IF NOT EXISTS staples (legend TEXT PRIMARY KEY, fetched_at INTEGER NOT NULL, data TEXT NOT NULL);
@@ -118,7 +171,8 @@ CREATE TABLE IF NOT EXISTS activity (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
     user_id TEXT,
-    message TEXT NOT NULL
+    message TEXT NOT NULL,
+    workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE
 );
 """
 
@@ -139,59 +193,228 @@ def db() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    # journal_mode can't change inside a transaction, so set it before db() opens one.
-    wal = sqlite3.connect(DB_PATH)
-    wal.execute("PRAGMA journal_mode=WAL")
-    wal.close()
-    with db() as conn:
-        conn.executescript(SCHEMA)
-        if not any(col["name"] == "status" for col in conn.execute("PRAGMA table_info(decks)")):
+    conn = sqlite3.connect(DB_PATH, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=OFF")
+        conn.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + tabletop.SCHEMA)
+
+        def columns(table: str) -> dict:
+            return {r["name"]: r for r in conn.execute(f"PRAGMA table_info({table})")}
+
+        if "status" not in columns("decks"):
             conn.execute("ALTER TABLE decks ADD COLUMN status TEXT NOT NULL DEFAULT 'built'")
-        if any(col["name"] == "owner_id" and col["notnull"] for col in conn.execute("PRAGMA table_info(copies)")):
+        if "format" not in columns("decks"):
+            conn.execute("ALTER TABLE decks ADD COLUMN format TEXT NOT NULL DEFAULT 'standard'")
+        if "extra" not in columns("cards"):
+            conn.execute("ALTER TABLE cards ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'")
+        if "search_name" not in columns("cards"):
+            conn.execute("ALTER TABLE cards ADD COLUMN search_name TEXT NOT NULL DEFAULT ''")
+        conn.executemany("UPDATE cards SET search_name = ? WHERE id = ?", [
+            (catalog.card_search_name(r["clean_name"], json.loads(r["tags"] or "[]")), r["id"])
+            for r in conn.execute("SELECT id, clean_name, tags FROM cards WHERE search_name = ''")])
+        if "is_admin" not in columns("users"):
+            conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        for table in ("decks", "copies", "activity"):
+            if "workspace_id" not in columns(table):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE")
+        if columns("copies")["owner_id"]["notnull"]:
             copies = re.search(r"CREATE TABLE IF NOT EXISTS copies \((.*?)\n\);", SCHEMA, re.S).group(1)
-            conn.executescript(f"PRAGMA foreign_keys=OFF; BEGIN; CREATE TABLE copies_new ({copies}\n); "
-                               "INSERT INTO copies_new SELECT * FROM copies; DROP TABLE copies; "
-                               "ALTER TABLE copies_new RENAME TO copies; "
-                               "CREATE INDEX IF NOT EXISTS copies_card ON copies(card_id); COMMIT; PRAGMA foreign_keys=ON;")
+            fields = "id, card_id, finish, owner_id, deck_id, qty, notes, created_at, updated_at, workspace_id"
+            conn.execute(f"CREATE TABLE copies_new ({copies}\n)")
+            conn.execute(f"INSERT INTO copies_new ({fields}) SELECT {fields} FROM copies")
+            conn.execute("DROP TABLE copies")
+            conn.execute("ALTER TABLE copies_new RENAME TO copies")
+            conn.execute("CREATE INDEX copies_card ON copies(card_id)")
+        _migrate_workspaces(conn)
+        conn.execute("CREATE INDEX IF NOT EXISTS decks_workspace ON decks(workspace_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS copies_workspace_card ON copies(workspace_id, card_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS activity_workspace ON activity(workspace_id, id DESC)")
+        _reconcile_all_copy_assignments(conn)
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _new_workspace(conn: sqlite3.Connection, name: str, kind: str) -> str:
+    wid = str(uuid.uuid4())
+    conn.execute("INSERT INTO workspaces VALUES (?, ?, ?, ?, ?)", (wid, name, kind, kind == "household", now_iso()))
+    return wid
+
+
+def _household(conn: sqlite3.Connection) -> str:
+    saved = conn.execute("SELECT value FROM meta WHERE key = 'primary_household'").fetchone()
+    if saved:
+        return saved["value"]
+    row = conn.execute("SELECT id FROM workspaces WHERE kind = 'household' ORDER BY created_at, id LIMIT 1").fetchone()
+    wid = row["id"] if row else _new_workspace(conn, "Household", "household")
+    conn.execute("INSERT INTO meta VALUES ('primary_household', ?)", (wid,))
+    return wid
+
+
+def _join_workspace(conn: sqlite3.Connection, uid: str, wid: str) -> None:
+    conn.execute("INSERT INTO workspace_members (workspace_id, user_id, created_at) VALUES (?, ?, ?)",
+                 (wid, uid, now_iso()))
+
+
+def _configured_names(key: str) -> set[str] | None:
+    value = os.environ.get(key)
+    return None if value is None else {name.strip().lower() for name in value.split(",") if name.strip()}
+
+
+def _has_admin(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM users WHERE is_admin = 1 LIMIT 1").fetchone() is not None
+
+
+def _migrate_workspaces(conn: sqlite3.Connection) -> None:
+    household = _household(conn)
+    tables = ("decks", "copies", "activity")
+    legacy = conn.execute(
+        "SELECT id, username, display_name FROM users u WHERE NOT EXISTS "
+        "(SELECT 1 FROM workspace_members m WHERE m.user_id = u.id)"
+    ).fetchall()
+    if legacy or any(conn.execute(f"SELECT 1 FROM {table} WHERE workspace_id IS NULL LIMIT 1").fetchone()
+                     for table in tables):
+        names = _configured_names("HOUSEHOLD_USERNAMES")
+        for user in legacy:
+            wid = household if names is None or user["username"].lower() in names else _new_workspace(
+                conn, f"{user['display_name']}'s workspace", "personal")
+            _join_workspace(conn, user["id"], wid)
+        for table in tables:
+            conn.execute(f"UPDATE {table} SET workspace_id = ? WHERE workspace_id IS NULL", (household,))
+        for table in ("decks", "copies"):
+            conn.execute(f"UPDATE {table} SET owner_id = NULL WHERE workspace_id = ? AND owner_id IN "
+                         "(SELECT user_id FROM workspace_members WHERE workspace_id != ?) AND NOT EXISTS "
+                         "(SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = owner_id)",
+                         (household, household, household))
+    admins = _configured_names("ADMIN_USERNAMES")
+    if admins:
+        conn.executemany(
+            "UPDATE users SET is_admin = 1 WHERE username = ? AND EXISTS "
+            "(SELECT 1 FROM workspace_members m WHERE m.user_id = users.id AND m.workspace_id = ?)",
+            [(name, household) for name in admins],
+        )
+    elif not _has_admin(conn):
+        conn.execute("UPDATE users SET is_admin = 1 WHERE id = (SELECT u.id FROM users u "
+                     "JOIN workspace_members m ON m.user_id = u.id "
+                     "WHERE m.workspace_id = ? ORDER BY u.created_at, u.rowid LIMIT 1)", (household,))
+
+
+_catalog_lock = asyncio.Lock()
+
+
 async def sync_catalog() -> int:
-    cards, prices = await catalog.fetch()
-    with db() as conn:
-        n = catalog.store(conn, cards, prices)
+    async with _catalog_lock:
+        cards, prices = await catalog.fetch()
+        with db() as conn:
+            n = catalog.store(conn, cards, prices)
     log.info("catalog synced: %d cards", n)
     return n
 
 
+async def sync_magic() -> int:
+    """Scryfall's bulk file is hundreds of MB: stream-parse and store off the event loop."""
+    path = await scryfall.download()
+    try:
+        def work() -> int:
+            with db() as conn:
+                return scryfall.store(conn, scryfall.iter_file(path))
+        return await asyncio.to_thread(work)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+SYNCS = {"riftbound": (sync_catalog, "catalog_synced"), "magic": (sync_magic, "magic_synced")}
+
+
+def _warm_image_sources() -> list[str]:
+    """All Riftbound cards plus Magic cards that appear in any collection or deck."""
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT img_url FROM cards "
+            "WHERE img_url != '' AND ("
+            "  game = 'riftbound' "
+            "  OR id IN (SELECT card_id FROM copies) "
+            "  OR id IN (SELECT card_id FROM deck_cards)"
+            ")"
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _schedule_image_warm(app: FastAPI) -> None:
+    if os.environ.get("WARM_CARD_IMAGES", os.environ.get("CATALOG_SYNC", "1")) != "1":
+        return
+    existing: asyncio.Task | None = getattr(app.state, "warm_images_task", None)
+    if existing and not existing.done():
+        return
+
+    async def run() -> None:
+        try:
+            sources = await asyncio.to_thread(_warm_image_sources)
+            await app.state.card_images.warm(sources)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - best-effort background warming
+            log.warning("card image warm failed: %s", e)
+
+    app.state.warm_images_task = asyncio.create_task(run())
+
+
 async def _sync_loop() -> None:
     while True:
-        with db() as conn:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'catalog_synced'").fetchone()
-        age = time.time() - datetime.fromisoformat(row["value"]).timestamp() if row else float("inf")
-        if age >= SYNC_HOURS * 3600:
-            try:
-                await sync_catalog()
-                age = 0
-            except Exception as e:  # noqa: BLE001 - keep serving with the old catalog
-                log.warning("catalog sync failed: %s", e)
-                age = SYNC_HOURS * 3600 - 1800
-        await asyncio.sleep(max(60, SYNC_HOURS * 3600 - age))
+        waits = []
+        synced_any = False
+        for game, (sync, key) in SYNCS.items():
+            if not features.game_enabled(game):
+                continue
+            with db() as conn:
+                row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            age = time.time() - datetime.fromisoformat(row["value"]).timestamp() if row else float("inf")
+            if age >= SYNC_HOURS * 3600:
+                try:
+                    await sync()
+                    synced_any = True
+                    age = 0
+                except Exception as e:  # noqa: BLE001 - keep serving with the old catalog
+                    log.warning("%s catalog sync failed: %s", game, e)
+                    age = SYNC_HOURS * 3600 - 1800
+            waits.append(SYNC_HOURS * 3600 - age)
+        if synced_any:
+            _schedule_image_warm(app)
+        await asyncio.sleep(max(60, min(waits)))
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
+async def lifespan(app: FastAPI):
     init_db()
+    app.state.card_images = card_images.CardImageCache(Path(DB_PATH).resolve().parent / "card-images")
+    app.state.warm_images_task = None
     task = asyncio.create_task(_sync_loop()) if os.environ.get("CATALOG_SYNC", "1") == "1" else None
+    _schedule_image_warm(app)
     yield
-    if task:
-        task.cancel()
+    for bg in (task, getattr(app.state, "warm_images_task", None)):
+        if bg:
+            bg.cancel()
+            with suppress(asyncio.CancelledError):
+                await bg
+    await app.state.card_images.aclose()
 
 
 app = FastAPI(title="deckbound-api", version="1.0", docs_url=None, redoc_url=None, lifespan=lifespan)
+
+
+@app.middleware("http")
+async def set_image_origin(request: Request, call_next):
+    token = image_origin.set(str(request.base_url).rstrip("/"))
+    try:
+        return await call_next(request)
+    finally:
+        image_origin.reset(token)
 
 
 # --- auth ----------------------------------------------------------------------------------------
@@ -200,6 +423,52 @@ class Caller(BaseModel):
     user_id: str
     username: str
     display_name: str
+    workspace_id: str
+    workspace_name: str
+    workspace_kind: Literal["household", "personal"]
+    workspace_member_count: int
+    is_admin: bool
+    ai_coach_enabled: bool
+    secondary_household: bool
+    personal_owner: bool = False
+
+
+class WorkspaceOut(BaseModel):
+    id: str
+    name: str
+    kind: Literal["household", "personal"]
+    member_count: int
+
+
+class Capabilities(BaseModel):
+    ai_coach: bool
+    catalog_sync: bool
+    manage_invites: bool
+    tabletop: bool = True
+    games: list[Game] = Field(default_factory=lambda: list(features.enabled_games()))
+
+
+class MeOut(BaseModel):
+    id: str
+    user_id: str
+    username: str
+    display_name: str
+    is_admin: bool
+    workspace: WorkspaceOut
+    capabilities: Capabilities
+
+
+def _me(c: Caller) -> MeOut:
+    return MeOut(id=c.user_id, user_id=c.user_id, username=c.username, display_name=c.display_name, is_admin=c.is_admin,
+                 workspace=WorkspaceOut(id=c.workspace_id, name=c.workspace_name, kind=c.workspace_kind,
+                                        member_count=c.workspace_member_count),
+                 capabilities=Capabilities(
+                     ai_coach=c.ai_coach_enabled and features.ai_coach_enabled(),
+                     catalog_sync=c.is_admin,
+                     manage_invites=features.invites_enabled() and (c.is_admin or c.secondary_household or c.personal_owner),
+                     tabletop=features.tabletop_enabled(),
+                     games=list(features.enabled_games()),
+                 ))
 
 
 def hash_password(password: str) -> str:
@@ -228,15 +497,26 @@ def caller(authorization: str | None = Header(default=None)) -> Caller:
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(401, "Sign in first.")
     with db() as conn:
-        row = conn.execute(
-            "SELECT u.id, u.username, u.display_name FROM sessions s JOIN users u ON u.id = s.user_id "
-            "WHERE s.token_hash = ? AND s.expires_at > ?",
+        row = conn.execute("SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
             (_token_hash(authorization[7:].strip()), int(time.time()))).fetchone()
-    if not row:
-        raise HTTPException(401, "Your sign-in expired; sign in again.")
-    return Caller(user_id=row["id"], username=row["username"], display_name=row["display_name"])
+        if not row:
+            raise HTTPException(401, "Your sign-in expired; sign in again.")
+        return _caller_row(conn, row["user_id"])
 
 
+def admin(c: Caller = Depends(caller)) -> Caller:
+    if not c.is_admin:
+        raise HTTPException(403, "Administrator access required.")
+    return c
+
+
+def partner_inviter(c: Annotated[Caller, Depends(caller)]) -> Caller:
+    if not (c.secondary_household or c.personal_owner):
+        raise HTTPException(403, "A shared household or your own personal workspace is required.")
+    return c
+
+
+# Failed sign-ins also end up in fail2ban's caddy-auth jail (401s on /auth/login); this is the in-process backstop.
 _login_failures: dict[str, deque[float]] = defaultdict(deque)
 LOGIN_FAILURES_PER_15_MIN = 10
 
@@ -263,7 +543,7 @@ class LoginIn(BaseModel):
 
 class SessionOut(BaseModel):
     token: str
-    user: Caller
+    user: MeOut
 
 
 def _new_session(conn: sqlite3.Connection, user_id: str) -> str:
@@ -275,25 +555,65 @@ def _new_session(conn: sqlite3.Connection, user_id: str) -> str:
 
 
 def _caller_row(conn: sqlite3.Connection, user_id: str) -> Caller:
-    r = conn.execute("SELECT id, username, display_name FROM users WHERE id = ?", (user_id,)).fetchone()
-    return Caller(user_id=r["id"], username=r["username"], display_name=r["display_name"])
+    r = conn.execute(
+        "SELECT u.id AS user_id, u.username, u.display_name, u.is_admin, w.id AS workspace_id, "
+        "w.name AS workspace_name, w.kind AS workspace_kind, w.ai_coach_enabled, "
+        "(w.kind = 'household' AND w.id != (SELECT value FROM meta WHERE key = 'primary_household')) AS secondary_household, "
+        "(w.kind = 'personal' AND u.id = (SELECT o.user_id FROM workspace_members o WHERE o.workspace_id = w.id "
+        "ORDER BY o.created_at, o.rowid LIMIT 1)) AS personal_owner, "
+        "(SELECT COUNT(*) FROM workspace_members WHERE workspace_id = w.id) AS workspace_member_count "
+        "FROM users u JOIN workspace_members m ON m.user_id = u.id JOIN workspaces w ON w.id = m.workspace_id "
+        "WHERE u.id = ? ORDER BY m.created_at, m.workspace_id LIMIT 1", (user_id,)
+    ).fetchone()
+    if not r:
+        raise HTTPException(403, "You don't have access to a workspace.")
+    return Caller(**dict(r))
 
 
 @app.post("/api/auth/signup", response_model=SessionOut, status_code=201)
 def signup(body: SignupIn, request: Request) -> SessionOut:
     ip = request.client.host if request.client else "?"
     _check_login_rate(ip)
-    code = os.environ.get("SIGNUP_CODE", "")
-    if not code or not hmac.compare_digest(body.signup_code.strip().encode(), code.encode()):
-        _login_failures[ip].append(time.monotonic())
-        raise HTTPException(403, "That sign-up code isn't right.")
     with db() as conn:
+        raw_supplied = body.signup_code.strip()
+        supplied = _clean_invite_code(body.signup_code)
+        invite = (
+            conn.execute(
+                "SELECT id, workspace_id, workspace_kind FROM invites WHERE code_hash = ? AND revoked_at IS NULL AND uses < max_uses "
+                "AND (expires_at IS NULL OR julianday(expires_at) > julianday('now'))", (_token_hash(supplied),)
+            ).fetchone()
+            if features.invites_enabled()
+            else None
+        )
+        code = os.environ.get("SIGNUP_CODE", "")
+        code_ok = bool(code) and (
+            hmac.compare_digest(supplied.encode(), code.encode())
+            or hmac.compare_digest(raw_supplied.encode(), code.encode())
+        )
+        if not invite and not code_ok:
+            _login_failures[ip].append(time.monotonic())
+            raise HTTPException(403, "That invite code isn't valid.")
         if conn.execute("SELECT 1 FROM users WHERE username = ?", (body.username,)).fetchone():
             raise HTTPException(409, "That username is taken.")
         uid = str(uuid.uuid4())
-        conn.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?)",
-                     (uid, body.username, body.display_name.strip(), hash_password(body.password), now_iso()))
-        return SessionOut(token=_new_session(conn, uid), user=_caller_row(conn, uid))
+        name = body.display_name.strip()
+        admins = _configured_names("ADMIN_USERNAMES")
+        is_admin = not invite and (body.username.lower() in admins if admins else not _has_admin(conn))
+        conn.execute("INSERT INTO users (id, username, display_name, password_hash, created_at, is_admin) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (uid, body.username, name, hash_password(body.password), now_iso(), is_admin))
+        if invite:
+            kind = invite["workspace_kind"]
+            workspace = invite["workspace_id"] or _new_workspace(
+                conn, f"{name}'s household" if kind == "household" else f"{name}'s workspace", kind)
+            conn.execute("UPDATE invites SET uses = uses + 1 WHERE id = ?", (invite["id"],))
+            if invite["workspace_id"] and kind == "household":
+                # A partner redeeming a solo owner's invite turns the personal workspace into a household.
+                conn.execute("UPDATE workspaces SET kind = 'household', ai_coach_enabled = 1 WHERE id = ? AND kind = 'personal'", (workspace,))
+        else:
+            workspace = _household(conn)
+        _join_workspace(conn, uid, workspace)
+        return SessionOut(token=_new_session(conn, uid), user=_me(_caller_row(conn, uid)))
 
 
 @app.post("/api/auth/login", response_model=SessionOut)
@@ -312,7 +632,123 @@ def login(body: LoginIn, request: Request) -> SessionOut:
             _login_failures[ip].remove(attempt)
         except ValueError:
             pass
-        return SessionOut(token=_new_session(conn, row["id"]), user=_caller_row(conn, row["id"]))
+        return SessionOut(token=_new_session(conn, row["id"]), user=_me(_caller_row(conn, row["id"])))
+
+
+class OidcExchangeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=256)
+
+
+def _oidc_redirect_uri(cfg: oidc.OidcConfig, request: Request) -> str:
+    return cfg.redirect_uri or f"{str(request.base_url).rstrip('/')}/api/auth/oidc/callback"
+
+
+def _oidc_error_redirect(code: str, clear_cookie: bool = False) -> RedirectResponse:
+    resp = RedirectResponse(f"/#oidc_error={quote(code, safe='')}", status_code=302)
+    if clear_cookie:
+        resp.delete_cookie(oidc.STATE_COOKIE, path="/api/auth/oidc")
+    return resp
+
+
+@app.get("/api/auth/oidc/config")
+def oidc_config() -> dict[str, object]:
+    cfg = oidc.load_config()
+    return {"enabled": cfg is not None, "name": cfg.display_name if cfg else "SSO"}
+
+
+@app.get("/api/auth/oidc/start")
+async def oidc_start(request: Request) -> RedirectResponse:
+    cfg = oidc.load_config()
+    if not cfg:
+        raise HTTPException(404, "SSO is not configured.")
+    try:
+        doc = await oidc.fetch_discovery(cfg.issuer)
+        state, challenge = oidc.start_flow()
+    except oidc.OidcError as exc:
+        if exc.code == "too_many_requests":
+            raise HTTPException(429, exc.message) from exc
+        log.warning("OIDC discovery failed: %s", exc.message)
+        return _oidc_error_redirect(exc.code)
+    url = oidc.build_authorize_url(
+        doc["authorization_endpoint"],
+        cfg.client_id,
+        _oidc_redirect_uri(cfg, request),
+        state,
+        challenge,
+    )
+    resp = RedirectResponse(url, status_code=302)
+    resp.set_cookie(
+        oidc.STATE_COOKIE,
+        state,
+        max_age=oidc.STATE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/api/auth/oidc",
+    )
+    return resp
+
+
+def _oidc_lookup_user_id(username: str) -> str | None:
+    with db() as conn:
+        row = conn.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        return row["id"] if row else None
+
+
+@app.get("/api/auth/oidc/callback")
+async def oidc_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+) -> RedirectResponse:
+    cfg = oidc.load_config()
+    if not cfg:
+        raise HTTPException(404, "SSO is not configured.")
+    if error:
+        return _oidc_error_redirect("cancelled", clear_cookie=True)
+    if not code:
+        return _oidc_error_redirect("missing_code", clear_cookie=True)
+    try:
+        verifier = oidc.consume_state(state, request.cookies.get(oidc.STATE_COOKIE))
+        userinfo = await oidc.exchange_code(cfg, code, verifier, _oidc_redirect_uri(cfg, request))
+    except oidc.OidcError as exc:
+        log.warning("OIDC callback failed (%s): %s", exc.code, exc.message)
+        return _oidc_error_redirect(exc.code, clear_cookie=True)
+    username = oidc.resolve_username(cfg, userinfo)
+    if not username:
+        return _oidc_error_redirect("no_account", clear_cookie=True)
+    user_id = await asyncio.to_thread(_oidc_lookup_user_id, username)
+    if not user_id:
+        return _oidc_error_redirect("no_account", clear_cookie=True)
+    try:
+        exchange = oidc.create_exchange_code(user_id)
+    except oidc.OidcError as exc:
+        return _oidc_error_redirect(exc.code, clear_cookie=True)
+    resp = RedirectResponse(f"/#oidc={quote(exchange, safe='')}", status_code=302)
+    resp.delete_cookie(oidc.STATE_COOKIE, path="/api/auth/oidc")
+    resp.set_cookie(
+        oidc.EXCHANGE_COOKIE,
+        exchange,
+        max_age=oidc.EXCHANGE_TTL_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=request.url.scheme == "https",
+        path="/api/auth/oidc",
+    )
+    return resp
+
+
+@app.post("/api/auth/oidc/exchange", response_model=SessionOut)
+def oidc_exchange(body: OidcExchangeIn, request: Request, response: Response) -> SessionOut:
+    if not oidc.load_config():
+        raise HTTPException(404, "SSO is not configured.")
+    response.delete_cookie(oidc.EXCHANGE_COOKIE, path="/api/auth/oidc")
+    user_id = oidc.consume_exchange_code(body.code.strip(), request.cookies.get(oidc.EXCHANGE_COOKIE))
+    if not user_id:
+        raise HTTPException(401, "SSO sign-in expired. Try again.")
+    with db() as conn:
+        return SessionOut(token=_new_session(conn, user_id), user=_me(_caller_row(conn, user_id)))
 
 
 @app.post("/api/auth/logout", status_code=204, response_class=Response)
@@ -322,9 +758,165 @@ def logout(authorization: str | None = Header(default=None), c: Caller = Depends
     return Response(status_code=204)
 
 
-@app.get("/api/me", response_model=Caller)
-def me(c: Caller = Depends(caller)) -> Caller:
-    return c
+@app.get("/api/me", response_model=MeOut)
+def me(c: Caller = Depends(caller)) -> MeOut:
+    return _me(c)
+
+
+class InviteOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=80)
+    max_uses: int = Field(default=1, ge=1, le=100)
+    expires_days: int = Field(default=7, ge=1, le=90)
+
+
+class InviteIn(InviteOptions):
+    workspace_kind: Literal["household", "personal", "new_household"] = "personal"
+
+
+class InviteOut(BaseModel):
+    id: str
+    label: str | None
+    workspace_id: str | None
+    workspace_kind: Literal["household", "personal"]
+    max_uses: int
+    uses: int
+    expires_at: str | None
+    created_by: str | None
+    revoked_at: str | None
+    created_at: str
+
+
+class InviteCreated(InviteOut):
+    code: str
+
+
+INVITE_FIELDS = "id, label, workspace_id, workspace_kind, max_uses, uses, expires_at, created_by, revoked_at, created_at"
+
+
+def _require_invites() -> None:
+    if not features.invites_enabled():
+        raise HTTPException(404, "Invites are disabled on this server.")
+
+
+@app.get("/api/admin/invites", response_model=list[InviteOut])
+def list_invites(c: Caller = Depends(admin), _: None = Depends(_require_invites)) -> list[InviteOut]:
+    with db() as conn:
+        return _list_invites(conn, c.workspace_id, include_unbound=True)
+
+
+def _list_invites(conn: sqlite3.Connection, workspace_id: str, *, include_unbound: bool = False) -> list[InviteOut]:
+    return [InviteOut(**dict(r)) for r in conn.execute(
+        f"SELECT {INVITE_FIELDS} FROM invites WHERE workspace_id = ? OR (? AND workspace_id IS NULL) "
+        "ORDER BY created_at DESC, rowid DESC", (workspace_id, include_unbound))]
+
+
+@app.post("/api/admin/invites", response_model=InviteCreated, status_code=201)
+def create_invite(body: InviteIn, c: Caller = Depends(admin), _: None = Depends(_require_invites)) -> InviteCreated:
+    if body.workspace_kind == "new_household" and body.max_uses != 1:
+        raise HTTPException(422, "A new household invite is single-use.")
+    with db() as conn:
+        workspace = _household(conn) if body.workspace_kind == "household" else None
+        kind = "personal" if body.workspace_kind == "personal" else "household"
+        return _insert_invite(conn, body, workspace, kind, c.user_id)
+
+
+_INVITE_ALPHABET = string.ascii_letters + string.digits
+
+
+def _new_invite_code(length: int = 32) -> str:
+    return "".join(secrets.choice(_INVITE_ALPHABET) for _ in range(length))
+
+
+def _clean_invite_code(value: str) -> str:
+    return "".join(ch for ch in value if not ch.isspace() and unicodedata.category(ch) not in ("Cf", "Cc"))
+
+
+def _insert_invite(conn: sqlite3.Connection, body: InviteOptions, workspace: str | None, kind: str,
+                   user_id: str) -> InviteCreated:
+    code = _new_invite_code()
+    iid = str(uuid.uuid4())
+    expires = (datetime.now(UTC) + timedelta(days=body.expires_days)).isoformat(timespec="seconds")
+    conn.execute("INSERT INTO invites (id, code_hash, label, workspace_id, workspace_kind, max_uses, expires_at, "
+                 "created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (iid, _token_hash(code), (body.label or "").strip() or None, workspace, kind,
+                  body.max_uses, expires, user_id, now_iso()))
+    row = conn.execute(f"SELECT {INVITE_FIELDS} FROM invites WHERE id = ?", (iid,)).fetchone()
+    return InviteCreated(code=code, **dict(row))
+
+
+@app.delete("/api/admin/invites/{invite_id}", status_code=204, response_class=Response)
+def revoke_invite(invite_id: str, c: Caller = Depends(admin), _: None = Depends(_require_invites)) -> Response:
+    return _revoke_invite(invite_id, c.workspace_id, include_unbound=True)
+
+
+def _revoke_invite(invite_id: str, workspace_id: str, *, include_unbound: bool = False) -> Response:
+    with db() as conn:
+        result = conn.execute("UPDATE invites SET revoked_at = COALESCE(revoked_at, ?) "
+                              "WHERE id = ? AND (workspace_id = ? OR (? AND workspace_id IS NULL))",
+                              (now_iso(), invite_id, workspace_id, include_unbound))
+        if not result.rowcount:
+            raise HTTPException(404, "No invite with that id.")
+    return Response(status_code=204)
+
+
+class AdminWorkspaceOut(WorkspaceOut):
+    ai_coach_enabled: bool
+    members: list[str]
+    created_at: str
+
+
+class AdminWorkspaceIn(BaseModel):
+    ai_coach_enabled: bool
+
+
+def _admin_workspaces(conn: sqlite3.Connection, workspace_id: str | None = None) -> list[AdminWorkspaceOut]:
+    rows = conn.execute(
+        "SELECT w.id, w.name, w.kind, w.ai_coach_enabled, w.created_at, "
+        "(SELECT json_group_array(display_name) FROM (SELECT u.display_name FROM workspace_members m "
+        " JOIN users u ON u.id = m.user_id WHERE m.workspace_id = w.id ORDER BY m.created_at, m.rowid)) AS members "
+        "FROM workspaces w WHERE ? IS NULL OR w.id = ? ORDER BY w.created_at, w.rowid", (workspace_id, workspace_id))
+    out = []
+    for r in rows:
+        members = json.loads(r["members"])
+        out.append(AdminWorkspaceOut(id=r["id"], name=r["name"], kind=r["kind"], member_count=len(members),
+                                     ai_coach_enabled=bool(r["ai_coach_enabled"]), members=members,
+                                     created_at=r["created_at"]))
+    return out
+
+
+@app.get("/api/admin/workspaces", response_model=list[AdminWorkspaceOut])
+def list_admin_workspaces(c: Caller = Depends(admin)) -> list[AdminWorkspaceOut]:
+    with db() as conn:
+        return _admin_workspaces(conn)
+
+
+@app.patch("/api/admin/workspaces/{workspace_id}", response_model=AdminWorkspaceOut)
+def update_admin_workspace(workspace_id: str, body: AdminWorkspaceIn,
+                           c: Caller = Depends(admin)) -> AdminWorkspaceOut:
+    with db() as conn:
+        if not conn.execute("UPDATE workspaces SET ai_coach_enabled = ? WHERE id = ?",
+                            (int(body.ai_coach_enabled), workspace_id)).rowcount:
+            raise HTTPException(404, "No workspace with that id.")
+        return _admin_workspaces(conn, workspace_id)[0]
+
+
+@app.get("/api/workspace/invites", response_model=list[InviteOut])
+def list_workspace_invites(c: Annotated[Caller, Depends(partner_inviter)], _: None = Depends(_require_invites)) -> list[InviteOut]:
+    with db() as conn:
+        return _list_invites(conn, c.workspace_id)
+
+
+@app.post("/api/workspace/invites", response_model=InviteCreated, status_code=201)
+def create_workspace_invite(body: InviteOptions, c: Annotated[Caller, Depends(partner_inviter)], _: None = Depends(_require_invites)) -> InviteCreated:
+    with db() as conn:
+        return _insert_invite(conn, body, c.workspace_id, "household", c.user_id)
+
+
+@app.delete("/api/workspace/invites/{invite_id}", status_code=204, response_class=Response)
+def revoke_workspace_invite(invite_id: str, c: Annotated[Caller, Depends(partner_inviter)], _: None = Depends(_require_invites)) -> Response:
+    return _revoke_invite(invite_id, c.workspace_id)
 
 
 @app.get("/health")
@@ -332,6 +924,17 @@ def health() -> dict:
     with db() as conn:
         conn.execute("SELECT 1")
     return {"ok": True}
+
+
+@app.get("/api/features")
+def server_features() -> dict:
+    return {
+        "ai_coach": features.ai_coach_enabled(),
+        "tabletop": features.tabletop_enabled(),
+        "invites": features.invites_enabled(),
+        "oidc": oidc.load_config() is not None,
+        "games": list(features.enabled_games()),
+    }
 
 
 class Person(BaseModel):
@@ -343,11 +946,13 @@ class Person(BaseModel):
 def people(c: Caller = Depends(caller)) -> list[Person]:
     with db() as conn:
         return [Person(id=r["id"], display_name=r["display_name"])
-                for r in conn.execute("SELECT id, display_name FROM users ORDER BY created_at")]
+                for r in conn.execute("SELECT u.id, u.display_name FROM users u JOIN workspace_members m ON m.user_id = u.id "
+                                      "WHERE m.workspace_id = ? ORDER BY u.created_at, u.rowid", (c.workspace_id,))]
 
 
 def _log(conn: sqlite3.Connection, c: Caller, message: str) -> None:
-    conn.execute("INSERT INTO activity (at, user_id, message) VALUES (?, ?, ?)", (now_iso(), c.user_id, message))
+    conn.execute("INSERT INTO activity (at, user_id, message, workspace_id) VALUES (?, ?, ?, ?)",
+                 (now_iso(), c.user_id, message, c.workspace_id))
 
 
 class Activity(BaseModel):
@@ -360,7 +965,8 @@ class Activity(BaseModel):
 def activity(c: Caller = Depends(caller)) -> list[Activity]:
     with db() as conn:
         rows = conn.execute("SELECT a.at, COALESCE(u.display_name, '') AS who, a.message FROM activity a "
-                            "LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100").fetchall()
+                            "LEFT JOIN users u ON u.id = a.user_id WHERE a.workspace_id = ? ORDER BY a.id DESC LIMIT 100",
+                            (c.workspace_id,)).fetchall()
     return [Activity(**dict(r)) for r in rows]
 
 
@@ -368,7 +974,7 @@ def activity(c: Caller = Depends(caller)) -> list[Activity]:
 
 class Card(BaseModel):
     id: str
-    game: str
+    game: Game
     name: str
     clean_name: str
     type: str
@@ -387,22 +993,28 @@ class Card(BaseModel):
     variant: str
     finishes: list[str]
     orientation: str
+    extra: dict = Field(default_factory=dict)
     price: float | None = None
     price_foil: float | None = None
+    price_etched: float | None = None
     owned: int = 0
 
 
 CARD_SELECT = (
     "SELECT c.*, (SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'normal') AS price, "
     "(SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'foil') AS price_foil, "
-    "COALESCE((SELECT SUM(qty) FROM copies k WHERE k.card_id = c.id), 0) AS owned FROM cards c"
+    "(SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'etched') AS price_etched, "
+    "COALESCE((SELECT SUM(qty) FROM copies k WHERE k.workspace_id = ? AND k.card_id = c.id), 0) AS owned FROM cards c"
 )
 
 
 def card_dict(r: sqlite3.Row) -> dict:
     d = dict(r)
-    for k in ("domains", "tags", "finishes"):
-        d[k] = json.loads(d[k] or "[]")
+    for k, default in (("domains", "[]"), ("tags", "[]"), ("finishes", "[]"), ("extra", "{}")):
+        d[k] = json.loads(d[k] or default)
+    if source := d["img_url"]:
+        card_id = quote(d["id"], safe="")
+        d["img_url"] = f"{image_origin.get()}/api/card-images/{card_id}?v={card_images.source_key(source)[:16]}"
     return d
 
 
@@ -410,8 +1022,8 @@ def _card(r: sqlite3.Row) -> Card:
     return Card(**{k: v for k, v in card_dict(r).items() if k in Card.model_fields})
 
 
-def get_card(conn: sqlite3.Connection, card_id: str) -> dict:
-    r = conn.execute(CARD_SELECT + " WHERE c.id = ?", (card_id,)).fetchone()
+def get_card(conn: sqlite3.Connection, workspace_id: str, card_id: str) -> dict:
+    r = conn.execute(CARD_SELECT + " WHERE c.id = ?", (workspace_id, card_id)).fetchone()
     if not r:
         raise HTTPException(404, "No card with that id.")
     return card_dict(r)
@@ -421,10 +1033,14 @@ def get_card(conn: sqlite3.Connection, card_id: str) -> dict:
 def search_cards(q: str = "", type: str = "", domain: str = "", set: str = "", owned: bool = False,
                  game: Game = "riftbound", limit: int = 60, offset: int = 0,
                  c: Caller = Depends(caller)) -> list[Card]:
-    where, args = ["c.game = ?", "c.type != ''"], [game]
+    where, args = ["c.game = ?", "c.type != ''"], [c.workspace_id, game]
     for word in q.split():
-        where.append("(c.clean_name LIKE ? OR c.text LIKE ? OR c.tags LIKE ?)")
-        args += [f"%{word}%"] * 3
+        if key := catalog.search_key(word):
+            where.append("(c.search_name LIKE ? OR c.text LIKE ?)")
+            args += [f"%{key}%", f"%{word}%"]
+        else:
+            where.append("c.text LIKE ?")
+            args.append(f"%{word}%")
     if type:
         where.append("c.type = ?")
         args.append(type)
@@ -435,7 +1051,8 @@ def search_cards(q: str = "", type: str = "", domain: str = "", set: str = "", o
         where.append("c.set_code = ?")
         args.append(set)
     if owned:
-        where.append("EXISTS (SELECT 1 FROM copies k WHERE k.card_id = c.id)")
+        where.append("EXISTS (SELECT 1 FROM copies k WHERE k.workspace_id = ? AND k.card_id = c.id)")
+        args.append(c.workspace_id)
     sql = (CARD_SELECT + " WHERE " + " AND ".join(where) +
            " ORDER BY c.set_code, c.num, c.variant LIMIT ? OFFSET ?")
     with db() as conn:
@@ -446,7 +1063,62 @@ def search_cards(q: str = "", type: str = "", domain: str = "", set: str = "", o
 @app.get("/api/cards/{card_id}", response_model=Card)
 def card_detail(card_id: str, c: Caller = Depends(caller)) -> Card:
     with db() as conn:
-        return Card(**{k: v for k, v in get_card(conn, card_id).items() if k in Card.model_fields})
+        return Card(**{k: v for k, v in get_card(conn, c.workspace_id, card_id).items() if k in Card.model_fields})
+
+
+class AdjustIn(BaseModel):
+    delta: Literal[-1, 1]
+
+
+@app.post("/api/cards/{card_id}/adjust", response_model=Card)
+def adjust_card(card_id: str, body: AdjustIn, c: Caller = Depends(caller)) -> Card:
+    """One-tap +/- from the card grid: adds to the binder, removes binder copies before sleeved deck copies."""
+    with db() as conn:
+        card = get_card(conn, c.workspace_id, card_id)
+        finishes = card["finishes"]
+        finish = "normal" if not finishes or "normal" in finishes else finishes[0]
+        if body.delta > 0:
+            keep_id = _add_copies(conn, c.workspace_id, card_id, finish, None, None, 1)
+            _log(conn, c, f"added 1× {card['clean_name']}")
+        else:
+            r = conn.execute(
+                "SELECT id, qty FROM copies WHERE workspace_id = ? AND card_id = ? "
+                "ORDER BY deck_id IS NOT NULL, notes != '', finish != ?, updated_at DESC, id LIMIT 1",
+                (c.workspace_id, card_id, finish)).fetchone()
+            if not r:
+                raise HTTPException(409, f"No copies of {card['clean_name']} to remove.")
+            if r["qty"] > 1:
+                conn.execute("UPDATE copies SET qty = qty - 1, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                             (now_iso(), c.workspace_id, r["id"]))
+                keep_id = r["id"]
+            else:
+                conn.execute("DELETE FROM copies WHERE workspace_id = ? AND id = ?", (c.workspace_id, r["id"]))
+                keep_id = None
+            _log(conn, c, f"removed 1× {card['clean_name']}")
+        _reconcile_copy_assignments(conn, c.workspace_id, card["game"], keep_id=keep_id)
+        return _card(conn.execute(CARD_SELECT + " WHERE c.id = ?", (c.workspace_id, card_id)).fetchone())
+
+
+def _image_source(card_id: str) -> str:
+    with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+        row = conn.execute("SELECT img_url FROM cards WHERE id = ?", (card_id,)).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(404, "No image for that card.")
+    return row[0]
+
+
+@app.get("/api/card-images/{card_id}", response_class=FileResponse)
+async def card_image(request: Request, source: str = Depends(_image_source)) -> FileResponse:
+    try:
+        path, media_type = await request.app.state.card_images.get(source)
+    except (card_images.ImageUnavailable, httpx.HTTPError, TimeoutError, OSError) as exc:
+        log.warning("card image unavailable: %s", exc)
+        raise HTTPException(502, "Card image unavailable.") from exc
+    cache_control = ("public, max-age=31536000, immutable"
+                     if request.query_params.get("v") == card_images.source_key(source)[:16]
+                     else "public, max-age=86400")
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": cache_control, "X-Content-Type-Options": "nosniff"})
 
 
 class SetOut(BaseModel):
@@ -463,16 +1135,29 @@ def list_sets(game: Game = "riftbound", c: Caller = Depends(caller)) -> list[Set
 
 
 @app.post("/api/catalog/sync")
-async def catalog_sync(c: Caller = Depends(caller)) -> dict:
-    return {"cards": await sync_catalog()}
+async def catalog_sync(c: Caller = Depends(admin)) -> dict:
+    """Refreshes enabled game catalogs; a failure in one game doesn't hold back the other."""
+    out: dict = {"cards": {}, "errors": {}}
+    for game, (sync, _) in SYNCS.items():
+        if not features.game_enabled(game):
+            continue
+        try:
+            out["cards"][game] = await sync()
+        except Exception as e:  # noqa: BLE001 - report per game, don't lose the other game's refresh
+            log.warning("%s catalog sync failed: %s", game, e)
+            out["errors"][game] = "sync failed"
+    if out["cards"]:
+        _schedule_image_warm(app)
+    return out
 
 
 @app.get("/api/catalog/status")
 def catalog_status(c: Caller = Depends(caller)) -> dict:
     with db() as conn:
-        row = conn.execute("SELECT value FROM meta WHERE key = 'catalog_synced'").fetchone()
-        n = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
-    return {"synced_at": row["value"] if row else None, "cards": n}
+        synced = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM meta WHERE key IN ('catalog_synced', 'magic_synced')")}
+        counts = {r[0]: r[1] for r in conn.execute("SELECT game, COUNT(*) FROM cards GROUP BY game")}
+    return {"games": {game: {"synced_at": synced.get(key), "cards": counts.get(game, 0)}
+                      for game, (_, key) in SYNCS.items() if features.game_enabled(game)}}
 
 
 # --- collection ----------------------------------------------------------------------------------
@@ -519,9 +1204,10 @@ COPY_SELECT = (
     "k.qty, k.notes, k.updated_at, c.*, "
     "(SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'normal') AS price, "
     "(SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'foil') AS price_foil, "
-    "COALESCE((SELECT SUM(qty) FROM copies z WHERE z.card_id = c.id), 0) AS owned "
+    "(SELECT market FROM prices p WHERE p.card_id = c.id AND p.finish = 'etched') AS price_etched, "
+    "COALESCE((SELECT SUM(qty) FROM copies z WHERE z.workspace_id = k.workspace_id AND z.card_id = c.id), 0) AS owned "
     "FROM copies k JOIN cards c ON c.id = k.card_id LEFT JOIN users u ON u.id = k.owner_id "
-    "LEFT JOIN decks d ON d.id = k.deck_id"
+    "LEFT JOIN decks d ON d.id = k.deck_id AND d.workspace_id = k.workspace_id"
 )
 
 
@@ -531,42 +1217,74 @@ def _copy(r: sqlite3.Row) -> CopyOut:
                    notes=r["notes"], updated_at=r["updated_at"])
 
 
-def _get_copy(conn: sqlite3.Connection, copy_id: str) -> sqlite3.Row:
-    r = conn.execute(COPY_SELECT + " WHERE k.id = ?", (copy_id,)).fetchone()
+def _get_copy(conn: sqlite3.Connection, workspace_id: str, copy_id: str) -> sqlite3.Row:
+    r = conn.execute(COPY_SELECT + " WHERE k.workspace_id = ? AND k.id = ?", (workspace_id, copy_id)).fetchone()
     if not r:
         raise HTTPException(404, "That card isn't in the collection anymore.")
     return r
 
 
-def _check_owner(conn: sqlite3.Connection, owner_id: str | None) -> None:
-    if owner_id and not conn.execute("SELECT 1 FROM users WHERE id = ?", (owner_id,)).fetchone():
+def _check_owner(conn: sqlite3.Connection, workspace_id: str, owner_id: str | None) -> None:
+    if owner_id is not None and not conn.execute("SELECT 1 FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+                                                (workspace_id, owner_id)).fetchone():
         raise HTTPException(400, "Unknown person.")
 
 
-def _check_deck(conn: sqlite3.Connection, deck_id: str | None) -> None:
-    if deck_id and not conn.execute("SELECT 1 FROM decks WHERE id = ?", (deck_id,)).fetchone():
-        raise HTTPException(400, "Unknown deck.")
+def _check_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str | None, game: Game | None = None) -> str | None:
+    if deck_id is None:
+        return
+    row = conn.execute("SELECT d.game, d.status, m.user_id AS owner_id FROM decks d LEFT JOIN workspace_members m "
+                       "ON m.workspace_id = d.workspace_id AND m.user_id = d.owner_id "
+                       "WHERE d.workspace_id = ? AND d.id = ?", (workspace_id, deck_id)).fetchone()
+    if not row:
+        raise HTTPException(404, "Unknown deck.")
+    if game is not None and row["game"] != game:
+        raise HTTPException(400, "The card and deck must be for the same game.")
+    return row["owner_id"] if row["status"] == "built" else None
 
 
-def _add_copies(conn: sqlite3.Connection, card_id: str, finish: str, owner_id: str | None, deck_id: str | None,
+def _check_deck_placement(conn: sqlite3.Connection, workspace_id: str, deck_id: str, owner: str | None,
+                          card_name: str, qty: int) -> None:
+    if owner is None:
+        raise HTTPException(409, "Only an Owned deck with an owner can hold physical copies. Choose the binder instead.")
+    listed, sleeved = conn.execute(
+        "WITH target AS (SELECT id, legend_id, champion_id FROM decks WHERE workspace_id = ? AND id = ?), "
+        "slots AS (SELECT dc.card_id, dc.qty FROM deck_cards dc JOIN target t ON t.id = dc.deck_id "
+        "UNION ALL SELECT legend_id, 1 FROM target UNION ALL SELECT champion_id, 1 FROM target) "
+        "SELECT (SELECT COALESCE(SUM(s.qty), 0) FROM slots s JOIN cards c ON c.id = s.card_id WHERE c.clean_name = ?), "
+        "(SELECT COALESCE(SUM(k.qty), 0) FROM copies k JOIN target t ON t.id = k.deck_id "
+        "JOIN cards c ON c.id = k.card_id WHERE k.workspace_id = ? AND c.clean_name = ?)",
+        (workspace_id, deck_id, card_name, workspace_id, card_name)).fetchone()
+    remaining = max(0, listed - sleeved)
+    if qty > remaining:
+        slots = "slot" if remaining == 1 else "slots"
+        raise HTTPException(409, f"This deck has {remaining} open {slots} for {card_name}. "
+                                "Reduce the quantity or choose the binder.")
+
+
+def _add_copies(conn: sqlite3.Connection, workspace_id: str, card_id: str, finish: str, owner_id: str | None, deck_id: str | None,
                 qty: int, notes: str = "") -> str:
     """Merges into an existing stack with the same printing, finish, owner and deck."""
-    r = conn.execute("SELECT id FROM copies WHERE card_id = ? AND finish = ? AND owner_id IS ? AND deck_id IS ? "
-                     "AND notes = ?", (card_id, finish, owner_id, deck_id, notes)).fetchone()
+    r = conn.execute("SELECT id FROM copies WHERE workspace_id = ? AND card_id = ? AND finish = ? "
+                     "AND owner_id IS ? AND deck_id IS ? AND notes = ?",
+                     (workspace_id, card_id, finish, owner_id, deck_id, notes)).fetchone()
     if r:
-        conn.execute("UPDATE copies SET qty = qty + ?, updated_at = ? WHERE id = ?", (qty, now_iso(), r["id"]))
+        conn.execute("UPDATE copies SET qty = qty + ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                     (qty, now_iso(), workspace_id, r["id"]))
         return r["id"]
     cid = str(uuid.uuid4())
-    conn.execute("INSERT INTO copies VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                 (cid, card_id, finish, owner_id, deck_id, qty, notes, now_iso(), now_iso()))
+    conn.execute("INSERT INTO copies (id, card_id, finish, owner_id, deck_id, qty, notes, created_at, updated_at, "
+                 "workspace_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (cid, card_id, finish, owner_id, deck_id, qty, notes, now_iso(), now_iso(), workspace_id))
     return cid
 
 
 @app.get("/api/copies", response_model=list[CopyOut])
 def list_copies(owner_id: str = "", deck_id: str = "", unassigned: bool = False, q: str = "", owner: str = "",
-                game: Game = "riftbound", c: Caller = Depends(caller)) -> list[CopyOut]:
+                game: Game = "riftbound", sort: Literal["catalog", "price_asc", "price_desc"] = "catalog",
+                c: Caller = Depends(caller)) -> list[CopyOut]:
     """owner_id=none (or owner=none) lists copies nobody owns; unassigned=true lists copies in no deck."""
-    where, args = ["c.game = ?"], [game]
+    where, args = ["k.workspace_id = ?", "c.game = ?"], [c.workspace_id, game]
     if "none" in (owner_id, owner):
         where.append("k.owner_id IS NULL")
     elif owner_id:
@@ -577,78 +1295,92 @@ def list_copies(owner_id: str = "", deck_id: str = "", unassigned: bool = False,
         args.append(deck_id)
     if unassigned:
         where.append("k.deck_id IS NULL")
-    for word in q.split():
-        where.append("c.clean_name LIKE ?")
+    for word in catalog.search_key(q).split():
+        where.append("c.search_name LIKE ?")
         args.append(f"%{word}%")
+    order = "c.set_code, c.num, u.display_name"
+    if sort != "catalog":
+        direction = "ASC" if sort == "price_asc" else "DESC"
+        order = ("(SELECT p.market FROM prices p WHERE p.card_id = k.card_id AND p.finish = k.finish) "
+                 f"{direction} NULLS LAST, {order}, k.id")
     with db() as conn:
-        rows = conn.execute(COPY_SELECT + " WHERE " + " AND ".join(where) +
-                            " ORDER BY c.set_code, c.num, u.display_name", args).fetchall()
+        if deck_id:
+            _check_deck(conn, c.workspace_id, deck_id)
+        rows = conn.execute(COPY_SELECT + " WHERE " + " AND ".join(where) + " ORDER BY " + order, args).fetchall()
     return [_copy(r) for r in rows]
 
 
 @app.post("/api/copies", response_model=CopyOut, status_code=201)
 def add_copies(body: CopyIn, c: Caller = Depends(caller)) -> CopyOut:
-    owner = None if body.unassigned else (body.owner_id or c.user_id)
     with db() as conn:
-        card = get_card(conn, body.card_id)
-        _check_owner(conn, owner)
-        _check_deck(conn, body.deck_id)
-        finish = "foil" if card["finishes"] == ["foil"] else body.finish
-        cid = _add_copies(conn, body.card_id, finish, owner, body.deck_id, body.qty, body.notes.strip())
+        card = get_card(conn, c.workspace_id, body.card_id)
+        _check_owner(conn, c.workspace_id, body.owner_id)
+        deck_owner = _check_deck(conn, c.workspace_id, body.deck_id, card["game"])
+        if body.deck_id is not None:
+            _check_deck_placement(conn, c.workspace_id, body.deck_id, deck_owner, card["clean_name"], body.qty)
+        finish = card["finishes"][0] if len(card["finishes"]) == 1 else body.finish  # e.g. foil- or etched-only printings
+        cid = _add_copies(conn, c.workspace_id, body.card_id, finish, deck_owner, body.deck_id,
+                          body.qty, body.notes.strip())
+        if deck_owner is not None:
+            _reconcile_copy_assignments(conn, c.workspace_id, card["game"], keep_id=cid)
+        copy = _copy(_get_copy(conn, c.workspace_id, cid))
         _log(conn, c, f"added {body.qty}× {card['clean_name']}")
-        return _copy(_get_copy(conn, cid))
+        return copy
 
 
 @app.patch("/api/copies/{copy_id}", response_model=CopyOut)
 def edit_copy(copy_id: str, body: CopyPatch, c: Caller = Depends(caller)) -> CopyOut:
     with db() as conn:
-        _get_copy(conn, copy_id)
+        r = _get_copy(conn, c.workspace_id, copy_id)
         for field, value in body.model_dump(exclude_none=True).items():
-            conn.execute(f"UPDATE copies SET {field} = ?, updated_at = ? WHERE id = ?", (value, now_iso(), copy_id))
-        return _copy(_get_copy(conn, copy_id))
+            conn.execute(f"UPDATE copies SET {field} = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                         (value, now_iso(), c.workspace_id, copy_id))
+        _reconcile_copy_assignments(conn, c.workspace_id, r["game"], keep_id=copy_id)
+        return _copy(_get_copy(conn, c.workspace_id, copy_id))
 
 
 @app.post("/api/copies/{copy_id}/move", response_model=CopyOut)
 def move_copies(copy_id: str, body: MoveIn, c: Caller = Depends(caller)) -> CopyOut:
-    """Hands cards to the other person and/or sleeves them into (or out of) a deck, splitting the stack if needed."""
+    """Moves physical copies between an Owned deck and the binder, splitting the stack if needed."""
     with db() as conn:
-        r = _get_copy(conn, copy_id)
+        r = _get_copy(conn, c.workspace_id, copy_id)
         if body.qty > r["qty"]:
             raise HTTPException(400, f"Only {r['qty']} in that stack.")
-        owner = None if body.unowned else (body.owner_id or r["owner_id"])
         deck = None if body.to_binder else (body.deck_id or r["deck_id"])
-        _check_owner(conn, owner)
-        _check_deck(conn, deck)
+        _check_owner(conn, c.workspace_id, body.owner_id)
+        owner = _check_deck(conn, c.workspace_id, deck, r["game"])
+        if body.deck_id is not None and body.deck_id != deck:
+            _check_deck(conn, c.workspace_id, body.deck_id, r["game"])
+        if deck == r["deck_id"]:
+            return _copy(r)
+        if deck is not None:
+            _check_deck_placement(conn, c.workspace_id, deck, owner, r["clean_name"], body.qty)
         if r["qty"] == body.qty:
-            conn.execute("DELETE FROM copies WHERE id = ?", (copy_id,))
+            conn.execute("DELETE FROM copies WHERE workspace_id = ? AND id = ?", (c.workspace_id, copy_id))
         else:
-            conn.execute("UPDATE copies SET qty = qty - ?, updated_at = ? WHERE id = ?", (body.qty, now_iso(), copy_id))
-        new_id = _add_copies(conn, r["id"], r["finish"], owner, deck, body.qty, r["notes"])
-        parts = []
-        if owner != r["owner_id"]:
-            if owner:
-                to = conn.execute("SELECT display_name FROM users WHERE id = ?", (owner,)).fetchone()[0]
-                parts.append(f"gave {body.qty}× {r['clean_name']} to {to}")
-            else:
-                parts.append(f"unassigned {body.qty}× {r['clean_name']}")
-        if deck != r["deck_id"]:
-            name = conn.execute("SELECT name FROM decks WHERE id = ?", (deck,)).fetchone()[0] if deck else "the binder"
-            parts.append(f"moved {body.qty}× {r['clean_name']} to {name}")
-        if parts:
-            _log(conn, c, "; ".join(parts))
-        return _copy(_get_copy(conn, new_id))
+            conn.execute("UPDATE copies SET qty = qty - ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                         (body.qty, now_iso(), c.workspace_id, copy_id))
+        new_id = _add_copies(conn, c.workspace_id, r["id"], r["finish"], owner, deck, body.qty, r["notes"])
+        _reconcile_copy_assignments(conn, c.workspace_id, r["game"], keep_id=new_id)
+        copy = _copy(_get_copy(conn, c.workspace_id, new_id))
+        _log(conn, c, f"moved {body.qty}× {r['clean_name']} to {copy.deck_name or 'the binder'}")
+        return copy
 
 
 @app.delete("/api/copies/{copy_id}", status_code=204, response_class=Response)
 def delete_copies(copy_id: str, qty: int | None = None, c: Caller = Depends(caller)) -> Response:
     with db() as conn:
-        r = _get_copy(conn, copy_id)
+        r = _get_copy(conn, c.workspace_id, copy_id)
         if qty is not None and qty > r["qty"]:
             raise HTTPException(400, f"Only {r['qty']} in that stack.")
         if qty is not None and 0 < qty < r["qty"]:
-            conn.execute("UPDATE copies SET qty = qty - ?, updated_at = ? WHERE id = ?", (qty, now_iso(), copy_id))
+            conn.execute("UPDATE copies SET qty = qty - ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+                         (qty, now_iso(), c.workspace_id, copy_id))
+            keep_id = copy_id
         else:
-            conn.execute("DELETE FROM copies WHERE id = ?", (copy_id,))
+            conn.execute("DELETE FROM copies WHERE workspace_id = ? AND id = ?", (c.workspace_id, copy_id))
+            keep_id = None
+        _reconcile_copy_assignments(conn, c.workspace_id, r["game"], keep_id=keep_id)
         _log(conn, c, f"removed {qty or r['qty']}× {r['clean_name']}")
     return Response(status_code=204)
 
@@ -665,18 +1397,24 @@ class Summary(BaseModel):
 def collection_summary(game: Game = "riftbound", c: Caller = Depends(caller)) -> list[Summary]:
     with db() as conn:
         rows = conn.execute(
+            "WITH workspace_copies AS ("
+            "SELECT k.owner_id, k.card_id, k.finish, k.qty, c.clean_name "
+            "FROM copies k JOIN cards c ON c.id = k.card_id "
+            "WHERE k.workspace_id = ? AND c.game = ? AND k.owner_id IS NOT NULL) "
             "SELECT u.id AS owner_id, u.display_name AS owner_name, COALESCE(SUM(k.qty), 0) AS cards, "
-            "COUNT(DISTINCT c.clean_name) AS unique_names, "
-            "COALESCE(SUM(k.qty * COALESCE(p.market, 0)), 0) AS value FROM users u "
-            "LEFT JOIN copies k ON k.owner_id = u.id LEFT JOIN cards c ON c.id = k.card_id AND c.game = ? "
+            "COUNT(DISTINCT k.clean_name) AS unique_names, "
+            "COALESCE(SUM(k.qty * COALESCE(p.market, 0)), 0) AS value FROM workspace_members m "
+            "JOIN users u ON u.id = m.user_id LEFT JOIN workspace_copies k ON k.owner_id = u.id "
             "LEFT JOIN prices p ON p.card_id = k.card_id AND p.finish = k.finish "
-            "GROUP BY u.id ORDER BY u.created_at", (game,)).fetchall()
+            "WHERE m.workspace_id = ? GROUP BY u.id ORDER BY u.created_at, u.rowid",
+            (c.workspace_id, game, c.workspace_id)).fetchall()
         free = conn.execute(
             "SELECT NULL AS owner_id, 'Unassigned' AS owner_name, COALESCE(SUM(k.qty), 0) AS cards, "
             "COUNT(DISTINCT c.clean_name) AS unique_names, COALESCE(SUM(k.qty * COALESCE(p.market, 0)), 0) AS value "
             "FROM copies k JOIN cards c ON c.id = k.card_id AND c.game = ? "
-            "LEFT JOIN prices p ON p.card_id = k.card_id AND p.finish = k.finish WHERE k.owner_id IS NULL",
-            (game,)).fetchone()
+            "LEFT JOIN prices p ON p.card_id = k.card_id AND p.finish = k.finish "
+            "WHERE k.workspace_id = ? AND k.owner_id IS NULL",
+            (game, c.workspace_id)).fetchone()
     return [Summary(owner_id=r["owner_id"], owner_name=r["owner_name"], cards=r["cards"], unique=r["unique_names"],
                     value=round(r["value"], 2)) for r in [*rows, *([free] if free["cards"] else [])]]
 
@@ -700,6 +1438,8 @@ class Guide(BaseModel):
 @app.get("/api/guide", response_model=Guide)
 def guide(game: Game = "riftbound", c: Caller = Depends(caller)) -> Guide:
     """How to play: the coach's primer and glossary, plus the collection's most-owned card in each domain."""
+    if game != "riftbound":
+        raise HTTPException(400, "The guide is only available for Riftbound.")
     points = riftbound_kb.primer_points()
     deck_rules = [p for p in points if p.startswith("Deck building:")]
     domains = []
@@ -707,8 +1447,9 @@ def guide(game: Game = "riftbound", c: Caller = Depends(caller)) -> Guide:
         for name, style in riftbound_kb.DOMAINS.items():
             rows = conn.execute(
                 CARD_SELECT + " WHERE c.game = ? AND c.domains = ? AND c.type IN ('Unit', 'Spell', 'Gear') "
-                "AND c.id IN (SELECT card_id FROM copies) ORDER BY owned DESC, c.clean_name LIMIT 12",
-                (game, json.dumps([name]))).fetchall()
+                "AND c.id IN (SELECT card_id FROM copies WHERE workspace_id = ?) "
+                "ORDER BY owned DESC, c.clean_name LIMIT 12",
+                (c.workspace_id, game, json.dumps([name]), c.workspace_id)).fetchall()
             seen: dict[str, Card] = {}
             for r in rows:
                 seen.setdefault(r["clean_name"], _card(r))
@@ -721,33 +1462,69 @@ def guide(game: Game = "riftbound", c: Caller = Depends(caller)) -> Guide:
 # --- decks ---------------------------------------------------------------------------------------
 
 DeckStatus = Literal["built", "idea"]
+MAX_DECK_LINES = 200
 
 
 class DeckEntry(BaseModel):
     card_id: str
-    zone: Zone
-    qty: int = Field(ge=1, le=12)
+    zone: str
+    qty: int = Field(ge=1)
 
 
 class DeckIn(BaseModel):
     name: str = Field(min_length=1, max_length=80)
-    game: Game = "riftbound"
+    game: Game | None = None
+    format: str | None = None
     owner_id: str | None = None
-    take_cards: bool = False  # owner picked in this edit: hand the deck's sleeved cards to the new owner
     status: DeckStatus | None = None  # None keeps the current status
     legend_id: str | None = None
     champion_id: str | None = None
     notes: str = Field(default="", max_length=4000)
-    cards: list[DeckEntry] = Field(default_factory=list, max_length=200)
+    cards: list[DeckEntry] = Field(default_factory=list, max_length=MAX_DECK_LINES)
+
+
+class FriendHave(BaseModel):
+    name: str
+    qty: int
 
 
 class DeckLine(BaseModel):
     card: Card
-    zone: Zone
+    zone: str
     qty: int
-    have: int  # copies this deck can use: not sleeved in another built deck
+    have: int  # copies this deck can use: not sleeved in another Owned deck
     sleeved: int
-    reserved: int  # copies sleeved in other built decks
+    reserved: int  # copies sleeved in other Owned decks
+    friends: list[FriendHave] = []  # only for cards this deck is short on
+
+
+def _friends_have(conn: sqlite3.Connection, workspace_id: str, game: str, names: set[str]) -> dict[str, list[FriendHave]]:
+    """Spare copies other workspaces on this server hold: binder stock not sleeved in or claimed by a deck."""
+    if not names:
+        return {}
+    rows = conn.execute(
+        "SELECT c.clean_name, k.workspace_id, SUM(k.qty) AS qty FROM copies k JOIN cards c ON c.id = k.card_id "
+        "WHERE k.workspace_id != ? AND k.deck_id IS NULL AND k.owner_id IS NULL AND c.game = ? "
+        f"AND c.clean_name IN ({','.join('?' * len(names))}) GROUP BY c.clean_name, k.workspace_id",
+        (workspace_id, game, *sorted(names))).fetchall()
+    members: dict[str, list[str]] = defaultdict(list)
+    for r in conn.execute("SELECT m.workspace_id, u.display_name FROM workspace_members m JOIN users u ON u.id = m.user_id "
+                          "WHERE m.workspace_id != ? ORDER BY m.created_at, u.display_name", (workspace_id,)):
+        members[r[0]].append(r[1])
+    out: dict[str, list[FriendHave]] = defaultdict(list)
+    for r in rows:
+        if members[r["workspace_id"]]:
+            out[r["clean_name"]].append(FriendHave(name=" & ".join(members[r["workspace_id"]]), qty=r["qty"]))
+    for have in out.values():
+        have.sort(key=lambda f: (-f.qty, f.name.lower()))
+    return out
+
+
+@app.get("/api/cards/{card_id}/friends", response_model=list[FriendHave])
+def card_friends(card_id: str, c: Caller = Depends(caller)) -> list[FriendHave]:
+    with db() as conn:
+        card = get_card(conn, c.workspace_id, card_id)
+        return _friends_have(conn, c.workspace_id, card["game"], {card["clean_name"]}).get(card["clean_name"], [])
 
 
 class Problem(BaseModel):
@@ -757,11 +1534,13 @@ class Problem(BaseModel):
 
 class DeckOut(BaseModel):
     id: str
-    game: str
+    game: Game
+    format: str
     name: str
     owner_id: str | None
     owner_name: str | None
     status: DeckStatus
+    collection_verified: bool
     legend: Card | None
     champion: Card | None
     notes: str
@@ -774,40 +1553,194 @@ class DeckOut(BaseModel):
 
 class DeckSummary(BaseModel):
     id: str
-    game: str
+    game: Game
+    format: str
     name: str
     owner_id: str | None
     owner_name: str | None
     status: DeckStatus
+    collection_verified: bool
     legend: Card | None
-    legal: bool
+    legal: bool | None
     count: int
     missing: int
     updated_at: str
 
 
-def _owned_by_name(conn: sqlite3.Connection, game: str, deck_id: str | None = None,
+def _owned_by_name(conn: sqlite3.Connection, workspace_id: str, game: str, deck_id: str | None = None,
                    reserved: bool = False) -> dict[str, int]:
-    """Copies per card name a deck can use: everything except copies sleeved in other built decks.
+    """Copies per card name a deck can use: everything except copies sleeved in other Owned decks.
     reserved=True counts those held-back copies instead."""
     held = "k.deck_id IS NOT NULL AND k.deck_id IS NOT ? AND d.status = 'built'"
     return {r[0]: r[1] for r in conn.execute(
         "SELECT c.clean_name, SUM(k.qty) FROM copies k JOIN cards c ON c.id = k.card_id "
-        f"LEFT JOIN decks d ON d.id = k.deck_id WHERE c.game = ? AND {'' if reserved else 'NOT '}({held}) "
-        "GROUP BY c.clean_name", (game, deck_id))}
+        "LEFT JOIN decks d ON d.id = k.deck_id AND d.workspace_id = k.workspace_id "
+        f"WHERE k.workspace_id = ? AND c.game = ? AND {'' if reserved else 'NOT '}({held}) "
+        "GROUP BY c.clean_name", (workspace_id, game, deck_id))}
 
 
 def _unit_price(card: dict, finish: str) -> float:
-    """Market price for a finish, falling back to the other finish when that one isn't priced (e.g. foil-only cards)."""
-    first, other = (card["price_foil"], card["price"]) if finish == "foil" else (card["price"], card["price_foil"])
-    return first if first is not None else (other or 0.0)
+    """Market price for a finish, falling back to the others when that one isn't priced (e.g. foil-only cards)."""
+    prices = {"normal": card.get("price"), "foil": card.get("price_foil"), "etched": card.get("price_etched")}
+    if prices.get(finish) is not None:
+        return prices[finish]
+    return next((p for p in prices.values() if p is not None), 0.0)
 
 
-def _deck_value(conn: sqlite3.Connection, deck_id: str, need: list[tuple[dict, int]]) -> float:
+def _set_copy_assignment(conn: sqlite3.Connection, row: sqlite3.Row, qty: int,
+                         owner: str | None, deck: str | None) -> None:
+    conn.execute("UPDATE copies SET qty = ?, owner_id = ?, deck_id = ?, updated_at = ? WHERE id = ? AND workspace_id = ?",
+                 (qty, owner, deck, now_iso(), row["id"], row["workspace_id"]))
+
+
+def _split_copy_assignment(conn: sqlite3.Connection, row: sqlite3.Row, qty: int,
+                           owner: str | None, deck: str | None) -> None:
+    conn.execute("INSERT INTO copies (id, card_id, finish, owner_id, deck_id, qty, notes, created_at, updated_at, workspace_id) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (str(uuid.uuid4()), row["card_id"], row["finish"], owner, deck, qty, row["notes"],
+                  row["created_at"], now_iso(), row["workspace_id"]))
+
+
+def _merge_duplicate_copies(conn: sqlite3.Connection, workspace_id: str, game: Game,
+                            keep_id: str | None = None) -> None:
+    rows = conn.execute(
+        "SELECT k.id, k.card_id, k.finish, k.owner_id, k.deck_id, k.notes, k.qty, k.created_at, k.updated_at "
+        "FROM copies k JOIN cards c ON c.id = k.card_id "
+        "WHERE k.workspace_id = ? AND c.game = ? "
+        "ORDER BY k.created_at, k.id", (workspace_id, game),
+    ).fetchall()
+    groups: dict[tuple, list[sqlite3.Row]] = defaultdict(list)
+    for row in rows:
+        groups[(row["card_id"], row["finish"], row["owner_id"], row["deck_id"], row["notes"])].append(row)
+    for stack in groups.values():
+        if len(stack) < 2:
+            continue
+        keeper = next((r for r in stack if r["id"] == keep_id), stack[0])
+        conn.execute(
+            "UPDATE copies SET qty = ?, created_at = ?, updated_at = ? WHERE workspace_id = ? AND id = ?",
+            (sum(r["qty"] for r in stack), min(r["created_at"] for r in stack),
+             max(r["updated_at"] for r in stack), workspace_id, keeper["id"]),
+        )
+        drop = [r["id"] for r in stack if r["id"] != keeper["id"]]
+        marks = ",".join("?" * len(drop))
+        conn.execute(f"DELETE FROM copies WHERE workspace_id = ? AND id IN ({marks})", (workspace_id, *drop))
+
+
+def _reconcile_copy_assignments(conn: sqlite3.Connection, workspace_id: str, game: Game,
+                                keep_id: str | None = None) -> None:
+    decks = dict(conn.execute(
+        "SELECT d.id, d.owner_id FROM decks d JOIN workspace_members m "
+        "ON m.workspace_id = d.workspace_id AND m.user_id = d.owner_id "
+        "WHERE d.workspace_id = ? AND d.game = ? AND d.status = 'built' ORDER BY d.created_at, d.id",
+        (workspace_id, game)).fetchall())
+    by_printing: dict[tuple[str, str], int] = defaultdict(int)
+    by_name: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for did, printing, name, qty in conn.execute(
+        "WITH built AS (SELECT d.* FROM decks d JOIN workspace_members m "
+        "ON m.workspace_id = d.workspace_id AND m.user_id = d.owner_id "
+        "WHERE d.workspace_id = ? AND d.game = ? AND d.status = 'built'), "
+        "slots AS (SELECT b.id, dc.card_id, dc.qty FROM built b JOIN deck_cards dc ON dc.deck_id = b.id "
+        "UNION ALL SELECT id, legend_id, 1 FROM built UNION ALL SELECT id, champion_id, 1 FROM built) "
+        "SELECT s.id, c.id, c.clean_name, SUM(s.qty) FROM slots s JOIN cards c ON c.id = s.card_id "
+        "GROUP BY s.id, c.id", (workspace_id, game)):
+        by_printing[did, printing] = qty
+        by_name[did][name] += qty
+    sleeved = conn.execute(
+        "SELECT k.*, c.clean_name FROM copies k JOIN cards c ON c.id = k.card_id "
+        "WHERE k.workspace_id = ? AND c.game = ? AND k.deck_id IS NOT NULL "
+        "ORDER BY k.card_id, k.finish, k.created_at, k.id", (workspace_id, game)).fetchall()
+    kept: dict[str, int] = defaultdict(int)
+    # Match exact printings first, in the same finish order as deck valuation.
+    for exact in (True, False):
+        for row in sleeved:
+            did, name, printing = row["deck_id"], row["clean_name"], row["card_id"]
+            if did not in decks:
+                continue
+            demand = by_printing[did, printing] if exact else by_name[did][name]
+            take = min(demand, row["qty"] - kept[row["id"]])
+            if exact:
+                by_printing[did, printing] -= take
+            by_name[did][name] -= take
+            kept[row["id"]] += take
+    for row in sleeved:
+        qty, did = kept[row["id"]], row["deck_id"]
+        if not qty:
+            _set_copy_assignment(conn, row, row["qty"], None, None)
+        elif qty != row["qty"]:
+            _set_copy_assignment(conn, row, qty, decks[did], did)
+            _split_copy_assignment(conn, row, row["qty"] - qty, None, None)
+        elif row["owner_id"] != decks[did]:
+            _set_copy_assignment(conn, row, qty, decks[did], did)
+
+    groups: list[tuple[list[sqlite3.Row], dict[str | None, int]]] = []
+    pools: dict[str, deque[dict[str | None, int]]] = defaultdict(deque)
+    binder = conn.execute(
+        "SELECT k.*, c.clean_name FROM copies k JOIN cards c ON c.id = k.card_id "
+        "WHERE k.workspace_id = ? AND c.game = ? AND k.deck_id IS NULL "
+        "ORDER BY k.created_at, k.card_id, k.finish, k.notes, k.id", (workspace_id, game))
+    for _, group in groupby(binder, key=lambda r: (r["created_at"], r["card_id"], r["finish"], r["notes"])):
+        rows = list(group)
+        desired: dict[str | None, int] = {None: sum(r["qty"] for r in rows)}
+        groups.append((rows, desired))
+        pools[rows[0]["clean_name"]].append(desired)
+    for did, owner in decks.items():
+        for name, qty in by_name[did].items():
+            pool = pools[name]
+            while qty and pool:
+                desired = pool[0]
+                take = min(qty, desired[None])
+                desired[owner] = desired.get(owner, 0) + take
+                desired[None] -= take
+                qty -= take
+                if not desired[None]:
+                    pool.popleft()
+    for rows, desired in groups:
+        _apply_binder_assignments(conn, rows, desired)
+    _merge_duplicate_copies(conn, workspace_id, game, keep_id=keep_id)
+
+
+def _apply_binder_assignments(conn: sqlite3.Connection, rows: list[sqlite3.Row], desired: dict[str | None, int]) -> None:
+    # Keep matches before moving anything, so an unchanged inventory retains its existing stack IDs.
+    unmatched = []
+    for row in rows:
+        owner = row["owner_id"]
+        keep = min(row["qty"], desired.get(owner, 0))
+        if keep:
+            desired[owner] -= keep
+            if keep < row["qty"]:
+                _set_copy_assignment(conn, row, keep, owner, None)
+        if keep < row["qty"]:
+            unmatched.append((row, keep, row["qty"] - keep))
+    for row, keep, qty in unmatched:
+        for owner, needed in desired.items():
+            take = min(qty, needed)
+            if not take:
+                continue
+            if keep:
+                _split_copy_assignment(conn, row, take, owner, None)
+            else:
+                _set_copy_assignment(conn, row, take, owner, None)
+            keep += take
+            qty -= take
+            desired[owner] -= take
+            if not qty:
+                break
+
+
+def _reconcile_all_copy_assignments(conn: sqlite3.Connection) -> None:
+    for workspace_id, game in conn.execute(
+        "SELECT DISTINCT k.workspace_id, c.game FROM copies k JOIN cards c ON c.id = k.card_id"
+    ).fetchall():
+        _reconcile_copy_assignments(conn, workspace_id, game)
+
+
+def _deck_value(conn: sqlite3.Connection, workspace_id: str, deck_id: str, need: list[tuple[dict, int]]) -> float:
     """Sleeved copies count at their own printing and finish; cards not sleeved yet at the listed printing."""
     stacks: list[list] = []  # [card_id, clean_name, unit price, qty left]
-    for r in conn.execute("SELECT card_id, finish, qty FROM copies WHERE deck_id = ?", (deck_id,)):
-        card = get_card(conn, r["card_id"])
+    for r in conn.execute("SELECT card_id, finish, SUM(qty) AS qty FROM copies WHERE workspace_id = ? AND deck_id = ? "
+                          "GROUP BY card_id, finish ORDER BY card_id, finish",
+                          (workspace_id, deck_id)):
+        card = get_card(conn, workspace_id, r["card_id"])
         stacks.append([card["id"], card["clean_name"], _unit_price(card, r["finish"]), r["qty"]])
     left = [[card, qty] for card, qty in need]
     total = 0.0
@@ -824,20 +1757,22 @@ def _deck_value(conn: sqlite3.Connection, deck_id: str, need: list[tuple[dict, i
     return round(total, 2)
 
 
-def load_deck(conn: sqlite3.Connection, deck_id: str) -> DeckOut:
+def load_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str) -> DeckOut:
     d = conn.execute("SELECT d.*, u.display_name AS owner_name FROM decks d LEFT JOIN users u ON u.id = d.owner_id "
-                     "WHERE d.id = ?", (deck_id,)).fetchone()
+                     "WHERE d.workspace_id = ? AND d.id = ?", (workspace_id, deck_id)).fetchone()
     if not d:
         raise HTTPException(404, "No deck with that id.")
-    legend = get_card(conn, d["legend_id"]) if d["legend_id"] else None
-    champion = get_card(conn, d["champion_id"]) if d["champion_id"] else None
+    legend = get_card(conn, workspace_id, d["legend_id"]) if d["legend_id"] else None
+    champion = get_card(conn, workspace_id, d["champion_id"]) if d["champion_id"] else None
     rows = conn.execute("SELECT card_id, zone, qty FROM deck_cards WHERE deck_id = ?", (deck_id,)).fetchall()
-    entries = [(get_card(conn, r["card_id"]), r["zone"], r["qty"]) for r in rows]
-    owned = _owned_by_name(conn, d["game"], deck_id)
-    reserved = _owned_by_name(conn, d["game"], deck_id, reserved=True)
-    sleeved = {r[0]: r[1] for r in conn.execute(
-        "SELECT c.clean_name, SUM(k.qty) FROM copies k JOIN cards c ON c.id = k.card_id WHERE k.deck_id = ? "
-        "GROUP BY c.clean_name", (deck_id,))}
+    entries = [(get_card(conn, workspace_id, r["card_id"]), r["zone"], r["qty"]) for r in rows]
+    owned = _owned_by_name(conn, workspace_id, d["game"], deck_id)
+    reserved = _owned_by_name(conn, workspace_id, d["game"], deck_id, reserved=True)
+    sleeved_rows = conn.execute(
+        "SELECT c.clean_name, SUM(k.qty) "
+        "FROM copies k JOIN cards c ON c.id = k.card_id WHERE k.workspace_id = ? AND k.deck_id = ? GROUP BY c.clean_name",
+        (workspace_id, deck_id)).fetchall()
+    sleeved = {r[0]: r[1] for r in sleeved_rows}
     need: dict[str, int] = defaultdict(int)
     for card, _, qty in entries:
         need[card["clean_name"]] += qty
@@ -845,58 +1780,107 @@ def load_deck(conn: sqlite3.Connection, deck_id: str) -> DeckOut:
         if card:
             need[card["clean_name"]] += 1
     missing = sum(max(0, n - owned.get(name, 0)) for name, n in need.items())
-    order = {"main": 0, "side": 1, "rune": 2, "battlefield": 3}
+    friends = _friends_have(conn, workspace_id, d["game"], {name for name, n in need.items() if n > owned.get(name, 0)})
+    config = GAMES[d["game"]]
+    order = {zone: i for i, zone in enumerate(config.deck_zones)}
     entries.sort(key=lambda e: (order[e[1]], e[0]["energy"] if e[0]["energy"] is not None else 99, e[0]["clean_name"]))
     lines = [DeckLine(card=Card(**{k: v for k, v in card.items() if k in Card.model_fields}), zone=zone, qty=qty,
                       have=owned.get(card["clean_name"], 0), sleeved=sleeved.get(card["clean_name"], 0),
-                      reserved=reserved.get(card["clean_name"], 0))
+                      reserved=reserved.get(card["clean_name"], 0), friends=friends.get(card["clean_name"], []))
              for card, zone, qty in entries]
-    problems = rules_riftbound.check(legend, champion, entries)
+    problems = config.validate_deck(legend, champion, entries) if config.validate_deck else []
 
     def as_card(x: dict | None) -> Card | None:
         return Card(**{k: v for k, v in x.items() if k in Card.model_fields}) if x else None
 
-    return DeckOut(id=d["id"], game=d["game"], name=d["name"], owner_id=d["owner_id"], owner_name=d["owner_name"],
-                   status=d["status"], legend=as_card(legend), champion=as_card(champion), notes=d["notes"], cards=lines,
+    return DeckOut(id=d["id"], game=d["game"], format=d["format"], name=d["name"],
+                   owner_id=d["owner_id"], owner_name=d["owner_name"],
+                   status=d["status"], collection_verified=d["status"] == "built" and missing == 0,
+                   legend=as_card(legend), champion=as_card(champion), notes=d["notes"], cards=lines,
                    problems=[Problem(**p) for p in problems], missing=missing,
-                   value=_deck_value(conn, deck_id, [(c, q) for c, _, q in entries] + [(x, 1) for x in (legend, champion) if x]),
+                   value=_deck_value(conn, workspace_id, deck_id,
+                                     [(c, q) for c, _, q in entries] + [(x, 1) for x in (legend, champion) if x]),
                    updated_at=d["updated_at"])
 
 
-def _save_deck(conn: sqlite3.Connection, deck_id: str, body: DeckIn) -> None:
+def _save_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str, body: DeckIn) -> None:
+    deck = conn.execute("SELECT game, format, status, legend_id, champion_id FROM decks WHERE workspace_id = ? AND id = ?",
+                        (workspace_id, deck_id)).fetchone()
+    if not deck:
+        raise HTTPException(404, "Unknown deck.")
+    game = deck["game"]
+    if body.game is not None and body.game != game:
+        raise HTTPException(400, "A deck's game cannot be changed.")
+    config = GAMES[game]
+    deck_format = body.format if body.format is not None else deck["format"]
+    if deck_format not in config.formats:
+        raise HTTPException(422, f"Invalid deck format for {game}; choose from {', '.join(config.formats)}.")
+    if game != "riftbound" and (body.legend_id is not None or body.champion_id is not None):
+        raise HTTPException(422, "Legend and Champion are only available for Riftbound decks.")
+    for entry in body.cards:
+        if entry.zone not in config.deck_zones:
+            raise HTTPException(422, f"Invalid deck zone for {game}; choose from {', '.join(config.deck_zones)}.")
+        if entry.qty > config.entry_qty_limit:
+            raise HTTPException(422, f"Deck entry quantity cannot exceed {config.entry_qty_limit} for {game}.")
+    cards_by_id: dict[str, dict] = {}
     for cid in [body.legend_id, body.champion_id] + [e.card_id for e in body.cards]:
-        if cid:
-            get_card(conn, cid)
-    if body.owner_id:
-        _check_owner(conn, body.owner_id)
-    old_owner = conn.execute("SELECT owner_id FROM decks WHERE id = ?", (deck_id,)).fetchone()[0]
-    if body.take_cards and body.owner_id and body.owner_id != old_owner:
-        # The deck's new owner takes the sleeved copies the old owner (or nobody) held; lent cards stay put.
-        for r in conn.execute("SELECT * FROM copies WHERE deck_id = ? AND (owner_id IS ? OR owner_id IS NULL)",
-                              (deck_id, old_owner)).fetchall():
-            conn.execute("DELETE FROM copies WHERE id = ?", (r["id"],))
-            _add_copies(conn, r["card_id"], r["finish"], body.owner_id, deck_id, r["qty"], r["notes"])
+        if cid is not None:
+            if cid not in cards_by_id:
+                cards_by_id[cid] = get_card(conn, workspace_id, cid)
+            if cards_by_id[cid]["game"] != game:
+                raise HTTPException(400, "The card and deck must be for the same game.")
+    effective_status = body.status or deck["status"]
+    check_names: set[str] = set()
+    if effective_status == "built":
+        need: dict[str, int] = defaultdict(int)
+        for entry in body.cards:
+            need[cards_by_id[entry.card_id]["clean_name"]] += entry.qty
+        for cid in (body.legend_id, body.champion_id):
+            if cid is not None:
+                need[cards_by_id[cid]["clean_name"]] += 1
+        if deck["status"] == "built":
+            old_need: dict[str, int] = defaultdict(int)
+            for row in conn.execute("SELECT card_id, qty FROM deck_cards WHERE deck_id = ?", (deck_id,)).fetchall():
+                old_need[get_card(conn, workspace_id, row["card_id"])["clean_name"]] += row["qty"]
+            for cid in (deck["legend_id"], deck["champion_id"]):
+                if cid is not None:
+                    old_need[get_card(conn, workspace_id, cid)["clean_name"]] += 1
+            check_names = {name for name, qty in need.items() if qty > old_need.get(name, 0)}
+        else:
+            check_names = set(need)
+        owned = _owned_by_name(conn, workspace_id, game, deck_id)
+        short = [(name, qty - owned.get(name, 0)) for name, qty in need.items()
+                 if name in check_names and qty > owned.get(name, 0)]
+        if short:
+            detail = ", ".join(f"{qty}× {name}" for name, qty in sorted(short))
+            raise HTTPException(409, "Owned decks can only use copies available in the workspace collection. "
+                                f"Short: {detail}.")
+    _check_owner(conn, workspace_id, body.owner_id)
     if body.status:
-        conn.execute("UPDATE decks SET status = ? WHERE id = ?", (body.status, deck_id))
-    conn.execute("UPDATE decks SET name = ?, owner_id = ?, legend_id = ?, champion_id = ?, notes = ?, updated_at = ? "
-                 "WHERE id = ?", (body.name.strip(), body.owner_id, body.legend_id, body.champion_id, body.notes,
-                                  now_iso(), deck_id))
+        conn.execute("UPDATE decks SET status = ? WHERE workspace_id = ? AND id = ?", (body.status, workspace_id, deck_id))
+    conn.execute("UPDATE decks SET name = ?, owner_id = ?, legend_id = ?, champion_id = ?, notes = ?, format = ?, "
+                 "updated_at = ? WHERE workspace_id = ? AND id = ?", (body.name.strip(), body.owner_id, body.legend_id,
+                    body.champion_id, body.notes, deck_format, now_iso(), workspace_id, deck_id))
     conn.execute("DELETE FROM deck_cards WHERE deck_id = ?", (deck_id,))
     merged: dict[tuple[str, str], int] = defaultdict(int)
     for e in body.cards:
         merged[(e.card_id, e.zone)] += e.qty
     conn.executemany("INSERT INTO deck_cards VALUES (?, ?, ?, ?)",
                      [(deck_id, cid, zone, qty) for (cid, zone), qty in merged.items()])
+    _reconcile_copy_assignments(conn, workspace_id, game)
 
 
 @app.get("/api/decks", response_model=list[DeckSummary])
 def list_decks(game: Game = "riftbound", c: Caller = Depends(caller)) -> list[DeckSummary]:
     with db() as conn:
-        ids = [r[0] for r in conn.execute("SELECT id FROM decks WHERE game = ? ORDER BY updated_at DESC", (game,))]
-        decks = [load_deck(conn, i) for i in ids]
-    return [DeckSummary(id=d.id, game=d.game, name=d.name, owner_id=d.owner_id, owner_name=d.owner_name,
-                        status=d.status, legend=d.legend, legal=not d.problems,
-                        count=sum(x.qty for x in d.cards if x.zone == "main") + (1 if d.champion else 0),
+        ids = [r[0] for r in conn.execute("SELECT id FROM decks WHERE workspace_id = ? AND game = ? "
+                                         "ORDER BY updated_at DESC", (c.workspace_id, game))]
+        decks = [load_deck(conn, c.workspace_id, i) for i in ids]
+    return [DeckSummary(id=d.id, game=d.game, format=d.format, name=d.name, owner_id=d.owner_id, owner_name=d.owner_name,
+                        status=d.status, collection_verified=d.collection_verified, legend=d.legend,
+                        legal=not d.problems if GAMES[d.game].validate_deck else None,
+                        count=sum(x.qty for x in d.cards if x.zone in GAMES[d.game].counted_deck_zones)
+                        + (1 if d.champion else 0),
                         missing=d.missing, updated_at=d.updated_at) for d in decks]
 
 
@@ -904,16 +1888,22 @@ def list_decks(game: Game = "riftbound", c: Caller = Depends(caller)) -> list[De
 def create_deck(body: DeckIn, c: Caller = Depends(caller)) -> DeckOut:
     with db() as conn:
         did = str(uuid.uuid4())
-        conn.execute("INSERT INTO decks (id, game, name, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                     (did, body.game, body.name.strip(), body.owner_id or c.user_id, now_iso(), now_iso()))
-        body.owner_id = body.owner_id or c.user_id
-        _save_deck(conn, did, body)
+        game = body.game or "riftbound"
+        if "owner_id" not in body.model_fields_set:
+            body.owner_id = c.user_id
+        _check_owner(conn, c.workspace_id, body.owner_id)
+        conn.execute("INSERT INTO decks (id, game, format, name, owner_id, status, created_at, updated_at, workspace_id) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (did, game, GAMES[game].default_format, body.name.strip(), body.owner_id,
+                      body.status or "idea", now_iso(), now_iso(), c.workspace_id))
+        _save_deck(conn, c.workspace_id, did, body)
         _log(conn, c, f"made the deck {body.name.strip()}")
-        return load_deck(conn, did)
+        return load_deck(conn, c.workspace_id, did)
 
 
 class AutoBuildIn(BaseModel):
     legend_id: str
+    game: Game = "riftbound"
     style: autobuild.Style = "balanced"
     owner_id: str | None = None
 
@@ -927,52 +1917,60 @@ def _base_printings(conn: sqlite3.Connection, game: str) -> dict[str, dict]:
 
 @app.post("/api/decks/autobuild", response_model=DeckOut, status_code=201)
 async def autobuild_deck(body: AutoBuildIn, c: Caller = Depends(caller)) -> DeckOut:
-    """An Idea deck for the Legend in the chosen style, filled from usable copies first."""
+    """A Theory deck for the Legend in the chosen style, filled from usable copies first."""
+    if body.game != "riftbound":
+        raise HTTPException(400, "Autobuild is only available for Riftbound.")
     with db() as conn:
-        legend = get_card(conn, body.legend_id)
+        legend = get_card(conn, c.workspace_id, body.legend_id)
+        if legend["game"] != "riftbound":
+            raise HTTPException(400, "Autobuild is only available for Riftbound.")
+        _check_owner(conn, c.workspace_id, body.owner_id)
     if legend["type"] != "Legend":
         raise HTTPException(400, f"{legend['clean_name']} isn't a Legend.")
     staples = await _staples_for(legend["clean_name"])
     with db() as conn:
-        if body.owner_id:
-            _check_owner(conn, body.owner_id)
+        _check_owner(conn, c.workspace_id, body.owner_id)
         cards = _base_printings(conn, legend["game"])
         all_tags = {t for x in cards.values() for t in x["tags"]}
         rates = {n: r for n, (r, _) in meta.by_name(conn, staples).items()}
-        champion, entries = autobuild.build(legend, cards, _owned_by_name(conn, legend["game"]), rates, body.style,
-                                            all_tags)
+        champion, entries = autobuild.build(legend, cards, _owned_by_name(conn, c.workspace_id, legend["game"]),
+                                            rates, body.style, all_tags)
         name = f"{legend['clean_name'].split(',')[0]} {autobuild.STYLE_LABELS[body.style]}"
         did = str(uuid.uuid4())
         owner = body.owner_id or c.user_id
-        conn.execute("INSERT INTO decks (id, game, name, owner_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                     (did, legend["game"], name, owner, now_iso(), now_iso()))
-        _save_deck(conn, did, DeckIn(name=name, game=legend["game"], owner_id=owner, status="idea",
+        conn.execute("INSERT INTO decks (id, game, name, owner_id, created_at, updated_at, workspace_id) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?)", (did, legend["game"], name, owner, now_iso(), now_iso(), c.workspace_id))
+        _save_deck(conn, c.workspace_id, did, DeckIn(name=name, game=legend["game"], owner_id=owner, status="idea",
                                      legend_id=legend["id"], champion_id=champion["id"] if champion else None,
                                      cards=[DeckEntry(card_id=x["id"], zone=z, qty=q) for x, z, q in entries]))
         _log(conn, c, f"auto-built the deck {name}")
-        return load_deck(conn, did)
+        return load_deck(conn, c.workspace_id, did)
 
 
 @app.get("/api/decks/{deck_id}", response_model=DeckOut)
 def get_deck(deck_id: str, c: Caller = Depends(caller)) -> DeckOut:
     with db() as conn:
-        return load_deck(conn, deck_id)
+        return load_deck(conn, c.workspace_id, deck_id)
 
 
 @app.put("/api/decks/{deck_id}", response_model=DeckOut)
 def update_deck(deck_id: str, body: DeckIn, c: Caller = Depends(caller)) -> DeckOut:
     with db() as conn:
-        load_deck(conn, deck_id)
-        _save_deck(conn, deck_id, body)
-        return load_deck(conn, deck_id)
+        _save_deck(conn, c.workspace_id, deck_id, body)
+        return load_deck(conn, c.workspace_id, deck_id)
 
 
 @app.delete("/api/decks/{deck_id}", status_code=204, response_class=Response)
 def delete_deck(deck_id: str, c: Caller = Depends(caller)) -> Response:
-    """Sleeved copies go back to their owner's binder (copies.deck_id is ON DELETE SET NULL)."""
+    """Return the deck's cards to the shared binder."""
     with db() as conn:
-        d = load_deck(conn, deck_id)
-        conn.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
+        d = load_deck(conn, c.workspace_id, deck_id)
+        if conn.execute("SELECT 1 FROM copies WHERE deck_id = ? AND workspace_id IS NOT ? LIMIT 1",
+                        (deck_id, c.workspace_id)).fetchone():
+            raise HTTPException(409, "This deck has an inconsistent inventory link.")
+        conn.execute("UPDATE copies SET deck_id = NULL WHERE workspace_id = ? AND deck_id = ?", (c.workspace_id, deck_id))
+        conn.execute("DELETE FROM decks WHERE workspace_id = ? AND id = ?", (c.workspace_id, deck_id))
+        _reconcile_copy_assignments(conn, c.workspace_id, d.game)
         _log(conn, c, f"deleted the deck {d.name}")
     return Response(status_code=204)
 
@@ -982,8 +1980,80 @@ class CoachIn(BaseModel):
     history: list[ai.Turn] = Field(default_factory=list, max_length=30)
 
 
+class CoachLineOut(ai.ChangeLine):
+    name: str
+
+
+class CoachChangeOut(BaseModel):
+    op: Literal["add", "remove", "swap"]
+    add: CoachLineOut | None
+    remove: CoachLineOut | None
+
+
 class CoachOut(BaseModel):
     reply: str
+    revision: str
+    changes: list[CoachChangeOut]
+
+
+class CoachApplyIn(ai.ProposedChanges):
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class CoachApplyOut(BaseModel):
+    deck: DeckOut
+    revision: str
+
+
+def _coach_lines(deck: DeckOut) -> dict[tuple[str, str], int]:
+    return {(line.card.id, line.zone): line.qty for line in deck.cards}
+
+
+def _coach_revision(deck: DeckOut) -> str:
+    shape = [deck.id, deck.status, deck.format, deck.legend.id if deck.legend else None,
+             deck.champion.id if deck.champion else None, sorted(_coach_lines(deck).items())]
+    return hashlib.sha256(json.dumps(shape).encode()).hexdigest()
+
+
+def _stage_coach_change(conn: sqlite3.Connection, deck: DeckOut, lines: dict[tuple[str, str], int],
+                        change: ai.DeckChange) -> CoachChangeOut:
+    allowed_zones = tuple(
+        z for z in GAMES[deck.game].deck_zones
+        if not (deck.game == "magic" and deck.format != "commander" and z == "commander")
+    )
+
+    def named(line: ai.ChangeLine | None) -> CoachLineOut | None:
+        if line is None:
+            return None
+        row = conn.execute("SELECT name FROM cards WHERE id = ? AND game = ?", (line.card_id, deck.game)).fetchone()
+        if not row or line.zone not in allowed_zones:
+            raise HTTPException(422, "A proposed card or zone is not available for this deck.")
+        return CoachLineOut(**line.model_dump(), name=row["name"])
+
+    remove, add = named(change.remove), named(change.add)
+    revised = lines.copy()
+    if remove:
+        key = (remove.card_id, remove.zone)
+        remaining = revised.get(key, 0) - remove.qty
+        if remaining < 0:
+            raise HTTPException(409, f"Not enough {remove.name} in the specified zone.")
+        if remaining:
+            revised[key] = remaining
+        else:
+            del revised[key]
+    if add:
+        key = (add.card_id, add.zone)
+        qty = revised.get(key, 0) + add.qty
+        if qty > GAMES[deck.game].entry_qty_limit:
+            raise HTTPException(422, f"Too many copies of {add.name} in the specified zone.")
+        revised[key] = qty
+    if revised == lines:
+        raise HTTPException(422, "The proposed change would not affect the deck.")
+    if len(revised) > MAX_DECK_LINES:
+        raise HTTPException(422, f"A deck can have at most {MAX_DECK_LINES} distinct lines.")
+    lines.clear()
+    lines.update(revised)
+    return CoachChangeOut(op=change.op, add=add, remove=remove)
 
 
 class Pick(BaseModel):
@@ -992,6 +2062,7 @@ class Pick(BaseModel):
     reasons: list[str]
     have: int
     in_deck: int
+    can_add: bool
     play_rate: float | None
 
 
@@ -1030,7 +2101,8 @@ async def _staples_for(name: str) -> dict | None:
     return data
 
 
-def _suggest(conn: sqlite3.Connection, deck: DeckOut, staples: dict | None) -> tuple[Suggestions, dict[str, str]]:
+def _suggest(conn: sqlite3.Connection, workspace_id: str, deck: DeckOut,
+             staples: dict | None) -> tuple[Suggestions, dict[str, str]]:
     """Owned cards ranked by how well they fit the deck, plus tournament staples it lacks. Also returns who holds
     each picked card, for the coach."""
     legend = deck.legend.model_dump() if deck.legend else None
@@ -1053,12 +2125,12 @@ def _suggest(conn: sqlite3.Connection, deck: DeckOut, staples: dict | None) -> t
             in_deck[c["clean_name"]] += 1
     battlefields = sum(q for c, z, q in lines if z == "battlefield")
     signatures = sum(q for c, z, q in lines if z in ("main", "side") and c["supertype"] == "Signature")
-    owned = _owned_by_name(conn, deck.game, deck.id)
-    reserved = _owned_by_name(conn, deck.game, deck.id, reserved=True)
+    owned = _owned_by_name(conn, workspace_id, deck.game, deck.id)
+    reserved = _owned_by_name(conn, workspace_id, deck.game, deck.id, reserved=True)
     names = set(owned) | {n for n, (r, _) in rates.items() if r >= 30}
     cards: dict[str, dict] = {}
     for r in conn.execute(CARD_SELECT + " WHERE c.game = ? AND c.clean_name IN (SELECT value FROM json_each(?)) "
-                          "ORDER BY c.variant != 'base', c.id", (deck.game, json.dumps(sorted(names)))):
+                          "ORDER BY c.variant != 'base', c.id", (workspace_id, deck.game, json.dumps(sorted(names)))):
         cards.setdefault(r["clean_name"], card_dict(r))
 
     def eligible(c: dict) -> bool:
@@ -1084,7 +2156,8 @@ def _suggest(conn: sqlite3.Connection, deck: DeckOut, staples: dict | None) -> t
             score += rate / 20
             reasons.insert(0, f"in {rate:.0f}% of tournament {first} decks")
         picks.append(Pick(card=Card(**{k: v for k, v in c.items() if k in Card.model_fields}), score=round(score, 2),
-                          reasons=reasons[:3], have=owned.get(name, 0), in_deck=in_deck[name], play_rate=rate))
+                          reasons=reasons[:3], have=owned.get(name, 0), in_deck=in_deck[name],
+                          can_add=deck.status != "built" or owned.get(name, 0) > in_deck[name], play_rate=rate))
     picks.sort(key=lambda p: (-p.score, -(p.play_rate or 0), p.card.clean_name))
     mine = [p for p in picks if p.have > 0][:30]
     staple_picks = sorted((p for p in picks if p.play_rate and p.play_rate >= 30 and not p.have
@@ -1094,7 +2167,7 @@ def _suggest(conn: sqlite3.Connection, deck: DeckOut, staples: dict | None) -> t
     for h in conn.execute(
             "SELECT c.clean_name, COALESCE(u.display_name, 'unassigned binder') AS display_name, SUM(k.qty) AS qty "
             "FROM copies k JOIN cards c ON c.id = k.card_id LEFT JOIN users u ON u.id = k.owner_id "
-            "WHERE c.game = ? GROUP BY c.clean_name, u.id", (deck.game,)):
+            "WHERE k.workspace_id = ? AND c.game = ? GROUP BY c.clean_name, u.id", (workspace_id, deck.game)):
         holders[h["clean_name"]].append(f"{h['display_name']} {h['qty']}")
     return (Suggestions(stats=DeckStats(**stats), picks=mine, staples=staple_picks,
                         tournament_decks=staples["total"] if staples else None),
@@ -1104,21 +2177,228 @@ def _suggest(conn: sqlite3.Connection, deck: DeckOut, staples: dict | None) -> t
 @app.get("/api/decks/{deck_id}/suggestions", response_model=Suggestions)
 async def deck_suggestions(deck_id: str, c: Caller = Depends(caller)) -> Suggestions:
     with db() as conn:
-        deck = load_deck(conn, deck_id)
+        deck = load_deck(conn, c.workspace_id, deck_id)
+    if deck.game != "riftbound":
+        raise HTTPException(400, "Deck suggestions are only available for Riftbound.")
     staples = await _staples(deck)
     with db() as conn:
-        return _suggest(conn, deck, staples)[0]
+        return _suggest(conn, c.workspace_id, deck, staples)[0]
+
+
+def _coach_collection(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, query: ai.CollectionSearch) -> dict:
+    where = ["c.game = ?", "EXISTS (SELECT 1 FROM copies k WHERE k.workspace_id = ? AND k.card_id = c.id)"]
+    args = [deck.game, caller.workspace_id]
+    for column, value in (("clean_name", query.name), ("text", query.text)):
+        if value.strip():
+            where.append(f"instr(lower(c.{column}), lower(?)) > 0")
+            args.append(value.strip())
+    if query.type.strip():
+        where.append("instr(lower(c.type), lower(?)) > 0" if deck.game == "magic" else "lower(c.type) = lower(?)")
+        args.append(query.type.strip())
+    if query.domain.strip():
+        where.append("EXISTS (SELECT 1 FROM json_each(c.domains) WHERE lower(value) = lower(?))")
+        args.append(query.domain.strip())
+    if query.deck.strip():
+        where.append(
+            "EXISTS (SELECT 1 FROM decks d WHERE d.workspace_id = ? AND d.game = ? "
+            "AND instr(lower(d.name), lower(?)) > 0 AND ("
+            "  EXISTS (SELECT 1 FROM cards x WHERE x.id IN (d.legend_id, d.champion_id) AND x.clean_name = c.clean_name) "
+            "  OR EXISTS (SELECT 1 FROM deck_cards dc JOIN cards x ON x.id = dc.card_id WHERE dc.deck_id = d.id AND x.clean_name = c.clean_name) "
+            "  OR EXISTS (SELECT 1 FROM copies k WHERE k.workspace_id = d.workspace_id AND k.deck_id = d.id AND k.card_id = c.id)"
+            "))"
+        )
+        args.extend((caller.workspace_id, deck.game, query.deck.strip()))
+    for cost, maximum in (("c.energy", query.max_energy), ("COALESCE(c.power, 0)", query.max_power)):
+        if maximum is not None:
+            where.append(f"{cost} <= ?")
+            args.append(maximum)
+    rows = conn.execute(
+        "SELECT c.id AS card_id, c.name, c.type, c.supertype, c.domains, c.energy, c.power, c.might, c.tags, c.text, c.extra "
+        "FROM cards c WHERE " + " AND ".join(where) + " ORDER BY c.clean_name, c.id LIMIT 21 OFFSET ?",
+        (*args, query.offset),
+    ).fetchall()
+    household = caller.workspace_kind == "household"
+    owner_column = ", u.display_name AS owner" if household else ""
+    owner_join = ("LEFT JOIN workspace_members m ON m.workspace_id = k.workspace_id AND m.user_id = k.owner_id "
+                  "LEFT JOIN users u ON u.id = m.user_id " if household else "")
+    owner_group = ", u.id" if household else ""
+    cards = []
+    for row in rows[:20]:
+        card = dict(row)
+        extra = json.loads(card.pop("extra") or "{}")
+        card["domains"] = json.loads(row["domains"])
+        card["tags"] = json.loads(row["tags"])
+        card["text"] = (row["text"] if deck.game == "magic" else ai.plain(row["text"]))[:1200]
+        if deck.game == "magic":
+            if extra.get("mana_cost"):
+                card["mana_cost"] = extra["mana_cost"]
+            if extra.get("power") is not None and extra.get("toughness") is not None:
+                card["power_toughness"] = f"{extra['power']}/{extra['toughness']}"
+            if extra.get("loyalty") is not None:
+                card["loyalty"] = extra["loyalty"]
+        card["locations"] = [dict(stack) for stack in conn.execute(
+            "SELECT k.finish, SUM(k.qty) AS qty, d.name AS deck, d.status AS deck_status, "
+            f"COALESCE(d.id = ?, 0) AS in_this_deck{owner_column} FROM copies k "
+            "LEFT JOIN decks d ON d.id = k.deck_id AND d.workspace_id = k.workspace_id "
+            f"{owner_join}WHERE k.workspace_id = ? AND k.card_id = ? "
+            f"GROUP BY k.finish, d.id{owner_group} ORDER BY k.finish, d.name, d.id{owner_group}",
+            (deck.id, caller.workspace_id, row["card_id"]),
+        )]
+        card["owned_qty"] = sum(stack["qty"] for stack in card["locations"])
+        card["binder_qty"] = sum(stack["qty"] for stack in card["locations"] if stack["deck"] is None)
+        cards.append(card)
+    return {"cards": cards, "next_offset": query.offset + 20 if len(rows) > 20 else None}
+
+
+def _coach_catalog(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, query: ai.CatalogSearch) -> dict:
+    where = ["c.game = ?", "c.type != ''"]
+    args: list = [deck.game]
+    for column, value in (("clean_name", query.name), ("text", query.text)):
+        if value.strip():
+            where.append(f"instr(lower(c.{column}), lower(?)) > 0")
+            args.append(value.strip())
+    if query.type.strip():
+        where.append("instr(lower(c.type), lower(?)) > 0" if deck.game == "magic" else "lower(c.type) = lower(?)")
+        args.append(query.type.strip())
+    if query.domain.strip():
+        where.append("EXISTS (SELECT 1 FROM json_each(c.domains) WHERE lower(value) = lower(?))")
+        args.append(query.domain.strip())
+    if query.tag.strip():
+        where.append("EXISTS (SELECT 1 FROM json_each(c.tags) WHERE lower(value) = lower(?))")
+        args.append(query.tag.strip())
+    if query.deck.strip():
+        where.append(
+            "EXISTS (SELECT 1 FROM decks d WHERE d.workspace_id = ? AND d.game = ? "
+            "AND instr(lower(d.name), lower(?)) > 0 AND ("
+            "  d.legend_id = c.id OR d.champion_id = c.id "
+            "  OR EXISTS (SELECT 1 FROM deck_cards dc WHERE dc.deck_id = d.id AND dc.card_id = c.id)"
+            "))"
+        )
+        args.extend((caller.workspace_id, deck.game, query.deck.strip()))
+    for cost, maximum in (("c.energy", query.max_energy), ("COALESCE(c.power, 0)", query.max_power)):
+        if maximum is not None:
+            where.append(f"{cost} <= ?")
+            args.append(maximum)
+    rows = conn.execute(
+        "WITH ranked AS ("
+        "  SELECT c.id AS card_id, c.clean_name AS name, c.type, c.supertype, c.domains, "
+        "         c.energy, c.power, c.might, c.tags, c.text, c.extra, "
+        "         ROW_NUMBER() OVER (PARTITION BY c.clean_name ORDER BY (c.variant != ''), c.id) AS rn "
+        "  FROM cards c WHERE " + " AND ".join(where) +
+        ") SELECT card_id, name, type, supertype, domains, energy, power, might, tags, text, extra "
+        "FROM ranked WHERE rn = 1 ORDER BY name, card_id LIMIT 21 OFFSET ?",
+        (*args, query.offset),
+    ).fetchall()
+    names = [row["name"] for row in rows[:20]]
+    owned: dict[str, int] = {}
+    if names:
+        marks = ",".join("?" * len(names))
+        for r in conn.execute(
+            f"SELECT c.clean_name, COALESCE(SUM(k.qty), 0) AS qty FROM copies k "
+            f"JOIN cards c ON c.id = k.card_id "
+            f"WHERE k.workspace_id = ? AND c.game = ? AND c.clean_name IN ({marks}) "
+            f"GROUP BY c.clean_name",
+            (caller.workspace_id, deck.game, *names),
+        ):
+            owned[r["clean_name"]] = r["qty"]
+    cards = []
+    for row in rows[:20]:
+        extra = json.loads(row["extra"] or "{}")
+        card = {
+            "card_id": row["card_id"],
+            "name": row["name"],
+            "type": row["type"],
+            "supertype": row["supertype"],
+            "domains": json.loads(row["domains"]),
+            "energy": row["energy"],
+            "power": row["power"],
+            "might": row["might"],
+            "tags": json.loads(row["tags"]),
+            "text": (row["text"] if deck.game == "magic" else ai.plain(row["text"]))[:1200],
+            "owned_qty": owned.get(row["name"], 0),
+        }
+        if deck.game == "magic":
+            if extra.get("mana_cost"):
+                card["mana_cost"] = extra["mana_cost"]
+            if extra.get("power") is not None and extra.get("toughness") is not None:
+                card["power_toughness"] = f"{extra['power']}/{extra['toughness']}"
+            if extra.get("loyalty") is not None:
+                card["loyalty"] = extra["loyalty"]
+        cards.append(card)
+    return {"cards": cards, "next_offset": query.offset + 20 if len(rows) > 20 else None}
 
 
 @app.post("/api/decks/{deck_id}/coach", response_model=CoachOut)
 async def coach(deck_id: str, body: CoachIn, c: Caller = Depends(caller)) -> CoachOut:
+    if not features.ai_coach_enabled():
+        raise HTTPException(403, "The deck coach is disabled on this server.")
     with db() as conn:
-        deck = load_deck(conn, deck_id)
-    staples = await _staples(deck)
+        deck = load_deck(conn, c.workspace_id, deck_id)
+    if not c.ai_coach_enabled:
+        raise HTTPException(403, "The deck coach is not available in this workspace.")
+    if deck.game == "riftbound":
+        staples = await _staples(deck)
+        with db() as conn:
+            sugg, holders = _suggest(conn, c.workspace_id, deck, staples)
+        suggestions_payload = sugg.model_dump()
+    else:
+        suggestions_payload, holders = None, {}
+    def search_collection(query: ai.CollectionSearch) -> dict:
+        with db() as conn:
+            return _coach_collection(conn, c, deck, query)
+
+    def search_catalog(query: ai.CatalogSearch) -> dict:
+        with db() as conn:
+            return _coach_catalog(conn, c, deck, query)
+
+    response = await ai.coach(c.user_id, {**deck.model_dump(), "workspace_kind": c.workspace_kind},
+                              suggestions_payload, holders, body.history, body.message,
+                              search_collection, search_catalog)
+    proposals = []
+    if response.changes:
+        lines = _coach_lines(deck)
+        with db() as conn:
+            for change in response.changes:
+                try:
+                    proposals.append(_stage_coach_change(conn, deck, lines, change))
+                except HTTPException:
+                    continue
+    return CoachOut(reply=response.reply, revision=_coach_revision(deck), changes=proposals)
+
+
+@app.post("/api/decks/{deck_id}/coach/apply", response_model=CoachApplyOut)
+def apply_coach_changes(deck_id: str, body: CoachApplyIn, c: Annotated[Caller, Depends(caller)]) -> CoachApplyOut:
+    if not features.ai_coach_enabled():
+        raise HTTPException(403, "The deck coach is disabled on this server.")
     with db() as conn:
-        sugg, holders = _suggest(conn, deck, staples)
-    reply = await ai.coach(c.user_id, deck.model_dump(), sugg.model_dump(), holders, body.history, body.message)
-    return CoachOut(reply=reply)
+        deck = load_deck(conn, c.workspace_id, deck_id)
+        if not c.ai_coach_enabled:
+            raise HTTPException(403, "The deck coach is not available in this workspace.")
+        if body.revision != _coach_revision(deck):
+            raise HTTPException(409, "The deck changed since these edits were suggested. Ask the coach again.")
+        lines = _coach_lines(deck)
+        for change in body.changes:
+            _stage_coach_change(conn, deck, lines, change)
+        _save_deck(conn, c.workspace_id, deck_id, DeckIn(
+            name=deck.name, owner_id=deck.owner_id, notes=deck.notes,
+            legend_id=deck.legend.id if deck.legend else None, champion_id=deck.champion.id if deck.champion else None,
+            cards=[DeckEntry(card_id=cid, zone=zone, qty=qty) for (cid, zone), qty in lines.items()],
+        ))
+        updated = load_deck(conn, c.workspace_id, deck_id)
+    return CoachApplyOut(deck=updated, revision=_coach_revision(updated))
+
+
+# --- tabletop ------------------------------------------------------------------------------------
+
+def _load_table_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str) -> DeckOut:
+    token = image_origin.set("")
+    try:
+        return load_deck(conn, workspace_id, deck_id)
+    finally:
+        image_origin.reset(token)
+
+
+app.include_router(table_routes.router(db, caller, _load_table_deck))
 
 
 # --- web app -------------------------------------------------------------------------------------

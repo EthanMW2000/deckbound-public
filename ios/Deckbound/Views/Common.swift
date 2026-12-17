@@ -12,27 +12,65 @@ struct DomainDots: View {
     }
 }
 
-/// Downloads card art with a memory cache. A load that fails (List rows often cancel theirs while scrolling) is retried,
-/// and runs again whenever the view reappears, so art never sticks on the placeholder the way `AsyncImage` can.
+/// Downloads card art with an in-memory cache, persistent disk URLCache, and in-flight deduplication.
+/// A load that fails (List rows often cancel theirs while scrolling) is retried, and runs again whenever
+/// the view reappears, so art never sticks on the placeholder the way `AsyncImage` can.
 final class CardImageLoader: @unchecked Sendable {
     static let shared = CardImageLoader()
     private let cache: NSCache<NSURL, UIImage> = {
         let c = NSCache<NSURL, UIImage>()
         c.countLimit = 300
+        c.totalCostLimit = 80 * 1024 * 1024
         return c
     }()
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.default
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("DeckboundCardImages", isDirectory: true)
+        config.urlCache = URLCache(memoryCapacity: 50 * 1024 * 1024, diskCapacity: 250 * 1024 * 1024, directory: dir)
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        config.httpMaximumConnectionsPerHost = 8
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config)
+    }()
+    private let lock = NSLock()
+    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
 
     func cached(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
 
     func load(_ url: URL) async -> UIImage? {
         if let hit = cached(url) { return hit }
+        let task = taskFor(url)
+        return await task.value
+    }
+
+    private func taskFor(_ url: URL) -> Task<UIImage?, Never> {
+        lock.lock()
+        defer { lock.unlock() }
+        if let existing = inFlight[url] { return existing }
+        let task = Task<UIImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            defer { self.removeInFlight(url) }
+            return await self.fetch(url)
+        }
+        inFlight[url] = task
+        return task
+    }
+
+    private func removeInFlight(_ url: URL) {
+        lock.lock()
+        inFlight[url] = nil
+        lock.unlock()
+    }
+
+    private func fetch(_ url: URL) async -> UIImage? {
         for attempt in 0..<3 {
             if attempt > 0 { try? await Task.sleep(for: .seconds(attempt)) }
-            guard !Task.isCancelled else { return nil }
-            if let (data, response) = try? await URLSession.shared.data(from: url),
+            if let (data, response) = try? await session.data(from: url),
                (response as? HTTPURLResponse)?.statusCode == 200,
                let image = UIImage(data: data) {
-                cache.setObject(image, forKey: url as NSURL)
+                let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+                cache.setObject(image, forKey: url as NSURL, cost: cost)
                 return image
             }
         }
@@ -44,6 +82,7 @@ struct CardImage: View {
     let card: Card
     /// Fill the frame (cropping) instead of fitting, for art strips.
     var fill = false
+    var cornerRadius: CGFloat = 6
     @State private var loaded: UIImage?
 
     var body: some View {
@@ -51,18 +90,57 @@ struct CardImage: View {
             if let image = loaded ?? card.imageURL.flatMap(CardImageLoader.shared.cached) {
                 Image(uiImage: image).resizable().aspectRatio(contentMode: fill ? .fill : .fit)
             } else {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(LinearGradient(colors: [Color(hex: 0x1c2030), Color(hex: 0x11141e)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(LinearGradient(colors: [Color(hex: 0x252b25), Color(hex: 0x151916)], startPoint: .topLeading, endPoint: .bottomTrailing))
                     .aspectRatio(card.orientation == "landscape" ? 1039 / 744 : 744 / 1039, contentMode: .fit)
-                    .overlay(Text(card.name).font(.caption).foregroundStyle(Theme.muted).padding(6).multilineTextAlignment(.center))
+                    .overlay(
+                        Text(card.name)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Theme.muted)
+                            .padding(6)
+                            .multilineTextAlignment(.center)
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: cornerRadius).strokeBorder(Theme.line))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: fill ? 0 : 8))
+        .clipShape(RoundedRectangle(cornerRadius: fill ? 0 : cornerRadius))
         .task(id: card.imageURL) {
+            guard let url = card.imageURL else {
+                loaded = nil
+                return
+            }
+            if let hit = CardImageLoader.shared.cached(url) {
+                loaded = hit
+                return
+            }
             loaded = nil
-            guard let url = card.imageURL else { return }
             loaded = await CardImageLoader.shared.load(url)
         }
+    }
+}
+
+/// Colored card-art glow stage used exclusively on Card detail (`ios-utility.png`).
+struct CardArtGlowStage: View {
+    let card: Card
+    var maxWidth: CGFloat = 210
+
+    private var glow: Color { Theme.glowColor(for: card.domains) }
+
+    var body: some View {
+        ZStack {
+            RadialGradient(
+                colors: [glow.opacity(0.38), glow.opacity(0.12), .clear],
+                center: .center,
+                startRadius: 12,
+                endRadius: maxWidth * 0.92
+            )
+            CardImage(card: card, cornerRadius: 8)
+                .frame(maxWidth: maxWidth)
+                .shadow(color: glow.opacity(0.36), radius: 22, y: 0)
+                .shadow(color: .black.opacity(0.65), radius: 8, y: 4)
+                .padding(.vertical, 16)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 
@@ -83,7 +161,7 @@ struct CardTile<Sub: View>: View {
                 }
             VStack(alignment: .leading, spacing: 4) {
                 Text(title ?? card.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                HStack(spacing: 6) { sub }.font(.system(size: 12.5)).foregroundStyle(Theme.muted).lineLimit(1)
+                sub.font(.system(size: 12.5)).foregroundStyle(Theme.muted).lineLimit(1)
             }.padding(.horizontal, 2)
         }
         .contentShape(Rectangle())
@@ -93,18 +171,36 @@ struct CardTile<Sub: View>: View {
 struct CardFacts: View {
     let card: Card
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(card.name).font(.title3.bold())
-            HStack(alignment: .firstTextBaseline) {
-                DomainDots(domains: card.domains)
-                Text(([card.type, card.supertype ?? "", card.rarity]
-                      + [card.energy.map { "\($0) energy" }, card.might.map { "\($0) might" }].compactMap { $0 })
-                    .filter { !$0.isEmpty }.joined(separator: " · "))
-            }.font(.subheadline).foregroundStyle(Theme.muted)
-            CardText(text: card.readableText)
-            Text("\(card.setName) #\(card.num.map(String.init) ?? "?") · \(money(card.price))"
-                 + (card.priceFoil.map { " (foil \(money($0)))" } ?? ""))
-                .font(.footnote).foregroundStyle(Theme.muted)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 6) {
+                let activeDomains = card.domains.filter { $0 != "Colorless" }
+                if !activeDomains.isEmpty {
+                    FlowLayout(spacing: 6) {
+                        ForEach(activeDomains, id: \.self) { DomainTag(name: $0) }
+                    }
+                }
+                Spacer(minLength: 4)
+                Text(([card.supertype, card.type].compactMap { $0 }.filter { !$0.isEmpty }).joined(separator: " "))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.muted)
+            }
+            let stats = ([card.rarity] + [card.energy.map { "\($0) energy" }, card.might.map { "\($0) might" }].compactMap { $0 })
+                .filter { !$0.isEmpty }
+            if !stats.isEmpty {
+                Text(stats.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            if !card.readableText.isEmpty {
+                CardText(text: card.readableText)
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.text)
+            }
+            Text("\(card.setName) #\(card.collectorNumber) · \(money(card.price))"
+                 + (card.priceFoil.map { " · foil \(money($0))" } ?? "")
+                 + (card.priceEtched.map { " · etched \(money($0))" } ?? ""))
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
         }
     }
 }
@@ -163,7 +259,17 @@ struct CardText: View {
     }
 }
 
-let gridColumns = [GridItem(.adaptive(minimum: 150), spacing: 12, alignment: .top)]
+/// Equal-width 3-column flexible grid filling the full horizontal width with tight uniform spacing.
+let collectionGridColumns = [
+    GridItem(.flexible(), spacing: 8, alignment: .top),
+    GridItem(.flexible(), spacing: 8, alignment: .top),
+    GridItem(.flexible(), spacing: 8, alignment: .top),
+]
+
+let gridColumns = [
+    GridItem(.flexible(), spacing: 12, alignment: .top),
+    GridItem(.flexible(), spacing: 12, alignment: .top),
+]
 
 struct ErrorText: View {
     let error: String?
@@ -175,4 +281,128 @@ struct ErrorText: View {
 /// Hides the keyboard whichever field has it, e.g. from a keyboard toolbar "Done" for multi-line fields.
 @MainActor func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+private final class KeyboardDismissTapRecognizer: UITapGestureRecognizer, UIGestureRecognizerDelegate {
+    private var isKeyboardVisible = false
+    private var showObserver: NSObjectProtocol?
+    private var hideObserver: NSObjectProtocol?
+
+    init() {
+        super.init(target: nil, action: nil)
+        addTarget(self, action: #selector(handleTap))
+        cancelsTouchesInView = false
+        delegate = self
+
+        let center = NotificationCenter.default
+        showObserver = center.addObserver(
+            forName: UIResponder.keyboardWillShowNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.isKeyboardVisible = true }
+        }
+        hideObserver = center.addObserver(
+            forName: UIResponder.keyboardDidHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.isKeyboardVisible = false }
+        }
+    }
+
+    deinit {
+        if let showObserver { NotificationCenter.default.removeObserver(showObserver) }
+        if let hideObserver { NotificationCenter.default.removeObserver(hideObserver) }
+    }
+
+    private weak var touchStartFirstResponder: UIView?
+
+    @objc private func handleTap() {
+        guard isKeyboardVisible else { return }
+        let initialResponder = touchStartFirstResponder
+        touchStartFirstResponder = nil
+        DispatchQueue.main.async { [weak self, weak initialResponder] in
+            guard let self, self.isKeyboardVisible else { return }
+            let currentResponder = self.view.flatMap(Self.findFirstResponder(in:))
+            if let currentResponder, currentResponder !== initialResponder {
+                return
+            }
+            dismissKeyboard()
+        }
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isKeyboardVisible, touch.window === self.view else { return false }
+        var view = touch.view
+        while let current = view {
+            if current is UITextField || current is UITextView || current is UISearchBar || current is UIControl {
+                return false
+            }
+            if (current is UICollectionViewCell || current is UITableViewCell), Self.containsTextInput(in: current) {
+                return false
+            }
+            let className = NSStringFromClass(type(of: current))
+            if className.contains("EditMenu") || className.contains("CalloutBar") || className.contains("ContextMenu") {
+                return false
+            }
+            view = current.superview
+        }
+        touchStartFirstResponder = self.view.flatMap(Self.findFirstResponder(in:))
+        return true
+    }
+
+    private static func containsTextInput(in view: UIView) -> Bool {
+        if view is UITextField || view is UITextView || view is UISearchBar {
+            return true
+        }
+        return view.subviews.contains { containsTextInput(in: $0) }
+    }
+
+    private static func findFirstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        for subview in view.subviews {
+            if let responder = findFirstResponder(in: subview) {
+                return responder
+            }
+        }
+        return nil
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+}
+
+private final class KeyboardDismissInstallerView: UIView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let window else { return }
+        let alreadyInstalled = window.gestureRecognizers?.contains { $0 is KeyboardDismissTapRecognizer } ?? false
+        if !alreadyInstalled {
+            window.addGestureRecognizer(KeyboardDismissTapRecognizer())
+        }
+    }
+}
+
+private struct KeyboardDismissWindowInstaller: UIViewRepresentable {
+    func makeUIView(context: Context) -> KeyboardDismissInstallerView {
+        let view = KeyboardDismissInstallerView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        return view
+    }
+
+    func updateUIView(_ uiView: KeyboardDismissInstallerView, context: Context) {}
+}
+
+extension View {
+    func dismissKeyboardOnInteract() -> some View {
+        self
+            .scrollDismissesKeyboard(.interactively)
+            .background(KeyboardDismissWindowInstaller())
+    }
 }

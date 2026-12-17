@@ -1,0 +1,1684 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LogEntry, TableAction, TableBattlefield, TableCard, TableCardInfo, TableSeat, TableState,
+} from "../tabletop";
+import {
+  MAGIC_PHASES, RIFTBOUND_PHASES, mainPile, playmatOption, zoneLabel,
+} from "../tabletop";
+import { Avatar, CardBack, CardText, Domains, Icon, Modal, Select } from "../ui";
+import { PlaymatPicker } from "./PlaymatPicker";
+
+type Send = (action: TableAction | { type: "refresh" }) => boolean;
+
+type InspectTarget = {
+  card: TableCardInfo;
+  entry?: TableCard;
+  zone?: string;
+  seat?: number;
+  mine: boolean;
+};
+
+type HoverState = {
+  card: TableCardInfo;
+  entry?: TableCard;
+  side: "left" | "right";
+};
+
+type DragPayload = {
+  fromZone: string;
+  cardId?: string;
+  name: string;
+};
+
+function cardStatsSummary(card: TableCardInfo): string[] {
+  const parts: string[] = [];
+  if (card.energy != null) parts.push(`Energy ${card.energy}`);
+  if (card.power != null) parts.push(`Power ${card.power}`);
+  if (card.might != null) parts.push(`Might ${card.might}`);
+  const extra = card.extra as Record<string, unknown> | undefined;
+  if (extra) {
+    if (typeof extra.mana_cost === "string" && extra.mana_cost) parts.push(extra.mana_cost);
+    if (extra.power != null && extra.toughness != null) parts.push(`${extra.power}/${extra.toughness}`);
+    if (extra.loyalty != null) parts.push(`Loyalty ${extra.loyalty}`);
+  }
+  return parts;
+}
+
+function TableCardTile({
+  entry,
+  zone,
+  mine,
+  live,
+  game,
+  selected,
+  compact = false,
+  onInspect,
+  onTap,
+  onHoverStart,
+  onHoverEnd,
+  onDragStartCard,
+  onDragEndCard,
+}: {
+  entry: TableCard;
+  zone: string;
+  mine: boolean;
+  live: boolean;
+  game: "magic" | "riftbound";
+  selected: boolean;
+  compact?: boolean;
+  onInspect: () => void;
+  onTap?: () => void;
+  onHoverStart: (e: React.MouseEvent, card: TableCardInfo, entry: TableCard) => void;
+  onHoverEnd: () => void;
+  onDragStartCard?: (payload: DragPayload) => void;
+  onDragEndCard?: () => void;
+}) {
+  const { card, tapped, counters, revealed } = entry;
+  const counterList = Object.entries(counters);
+  const canDrag = mine && live && !!onDragStartCard;
+  const tapLabel = game === "riftbound" ? (tapped ? "Ready" : "Exhaust") : (tapped ? "Untap" : "Tap");
+
+  return (
+    <div
+      className={`tt-card ${tapped ? "is-tapped" : ""} ${selected ? "is-selected" : ""} ${compact ? "is-compact" : ""} ${card.orientation === "landscape" ? "is-wide" : ""}`}
+      role="button"
+      tabIndex={0}
+      aria-pressed={selected}
+      aria-label={`${card.name}${tapped ? (game === "riftbound" ? ", exhausted" : ", tapped") : ""}`}
+      draggable={canDrag}
+      onDragStart={(e) => {
+        if (!canDrag) return;
+        onHoverEnd();
+        const payload: DragPayload = { fromZone: zone, cardId: entry.instance_id, name: card.name };
+        e.dataTransfer.setData("application/x-deckbound-card", JSON.stringify(payload));
+        e.dataTransfer.effectAllowed = "move";
+        onDragStartCard?.(payload);
+      }}
+      onDragEnd={() => onDragEndCard?.()}
+      onClick={(e) => { e.stopPropagation(); onInspect(); }}
+      onDoubleClick={(e) => {
+        e.stopPropagation();
+        if (mine && live && onTap) onTap();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === " " || e.key === "Enter") {
+          e.preventDefault();
+          onInspect();
+        } else if ((e.key === "t" || e.key === "T") && mine && live && onTap) {
+          e.preventDefault();
+          onTap();
+        }
+      }}
+      onMouseEnter={(e) => onHoverStart(e, card, entry)}
+      onMouseLeave={onHoverEnd}
+    >
+      <div className="tt-card-art">
+        {card.img_url
+          ? <img src={card.img_url} alt={card.name} loading="lazy" draggable={false} />
+          : <CardBack />}
+        {tapped && <span className="tt-card-state">{game === "riftbound" ? "EXH" : "TAP"}</span>}
+        {revealed && <span className="tt-card-revealed">Shown</span>}
+        {counterList.length > 0 && (
+          <span className="tt-card-counters">
+            {counterList.map(([k, v]) => `${k} ${v}`).join(" · ")}
+          </span>
+        )}
+        {mine && live && onTap && !compact && (
+          <button
+            type="button"
+            className="tt-quick-tap"
+            title={`${tapLabel} (double-click or T)`}
+            onClick={(e) => { e.stopPropagation(); onTap(); }}
+          >
+            {tapLabel}
+          </button>
+        )}
+      </div>
+      <span className="tt-card-name">{card.name}</span>
+    </div>
+  );
+}
+
+function PileStack({
+  label,
+  count,
+  topCard,
+  faceDown = false,
+  zone,
+  mine,
+  live,
+  dragActive,
+  isOver,
+  onClick,
+  onDragStartTop,
+  onDragEndCard,
+  onDragOverZone,
+  onDragLeaveZone,
+  onDropZone,
+  onHoverStart,
+  onHoverEnd,
+}: {
+  label: string;
+  count: number;
+  topCard?: TableCard;
+  faceDown?: boolean;
+  zone: string;
+  mine: boolean;
+  live: boolean;
+  dragActive: boolean;
+  isOver: boolean;
+  onClick?: () => void;
+  onDragStartTop?: (payload: DragPayload) => void;
+  onDragEndCard?: () => void;
+  onDragOverZone?: (e: React.DragEvent) => void;
+  onDragLeaveZone?: (e: React.DragEvent) => void;
+  onDropZone?: (e: React.DragEvent) => void;
+  onHoverStart?: (e: React.MouseEvent, card: TableCardInfo, entry?: TableCard) => void;
+  onHoverEnd?: () => void;
+}) {
+  const canDragTop = mine && live && count > 0 && !!onDragStartTop && (faceDown || !!topCard);
+  return (
+    <div
+      className={`tt-pile ${dragActive && mine ? "is-drop-ready" : ""} ${isOver ? "is-drop-over" : ""}`}
+      onDragOver={onDragOverZone}
+      onDragLeave={onDragLeaveZone}
+      onDrop={onDropZone}
+    >
+      <div
+        className="tt-pile-stack"
+        role="button"
+        tabIndex={0}
+        aria-label={`${label}, ${count} cards`}
+        draggable={canDragTop}
+        onDragStart={(e) => {
+          if (!canDragTop) return;
+          onHoverEnd?.();
+          const payload: DragPayload = {
+            fromZone: zone,
+            cardId: faceDown ? undefined : topCard?.instance_id,
+            name: faceDown ? `Top of ${label}` : (topCard?.card.name ?? label),
+          };
+          e.dataTransfer.setData("application/x-deckbound-card", JSON.stringify(payload));
+          e.dataTransfer.effectAllowed = "move";
+          onDragStartTop?.(payload);
+        }}
+        onDragEnd={() => onDragEndCard?.()}
+        onClick={onClick}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onClick?.(); } }}
+        onMouseEnter={(e) => {
+          if (!faceDown && topCard && onHoverStart) onHoverStart(e, topCard.card, topCard);
+        }}
+        onMouseLeave={() => onHoverEnd?.()}
+      >
+        {count === 0 ? (
+          <div className="tt-pile-empty">Empty</div>
+        ) : faceDown || !topCard?.card.img_url ? (
+          <CardBack />
+        ) : (
+          <img src={topCard.card.img_url} alt={topCard.card.name} loading="lazy" draggable={false} />
+        )}
+        <span className="tt-pile-count">{count}</span>
+      </div>
+      <span className="tt-pile-label">{label}</span>
+    </div>
+  );
+}
+
+export function TableBoard({
+  table,
+  live,
+  log,
+  send,
+}: {
+  table: TableState;
+  live: boolean;
+  log: LogEntry[];
+  send: Send;
+}) {
+  const own = table.seats.find((s) => s.seat === table.your_seat);
+  const opponents = table.seats.filter((s) => s.seat !== table.your_seat);
+  const isHost = table.your_seat === table.host_seat;
+  const main = mainPile(table.game);
+  const phases = table.game === "magic" ? MAGIC_PHASES : RIFTBOUND_PHASES;
+  const stackName = table.game === "magic" ? "Stack" : "Chain";
+  const stack = table.stack ?? [];
+  const battlefields = table.battlefields ?? [];
+  const turn = table.turn;
+
+  const [inspected, setInspected] = useState<InspectTarget | null>(null);
+  const [hover, setHover] = useState<HoverState | null>(null);
+  const hoverTimer = useRef<number | null>(null);
+  const [dragging, setDragging] = useState<DragPayload | null>(null);
+  const [dropZone, setDropZone] = useState<string | null>(null);
+  const [playmatOpen, setPlaymatOpen] = useState(false);
+  const [stackOpen, setStackOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [pileModal, setPileModal] = useState<{ seat: TableSeat; zone: string } | null>(null);
+  const [mulliganOpen, setMulliganOpen] = useState(false);
+  const [mulliganCount, setMulliganCount] = useState(table.game === "magic" ? 7 : 4);
+  const [abilityText, setAbilityText] = useState("");
+  const [counterName, setCounterName] = useState("+1/+1");
+  const [counterVal, setCounterVal] = useState(1);
+  const [moveDest, setMoveDest] = useState<string>(table.game === "magic" ? "battlefield" : "board");
+  const [dimArtwork, setDimArtwork] = useState<boolean>(() => {
+    try { return localStorage.getItem("deckbound.playmat.dim") === "1"; } catch { return false; }
+  });
+
+  // Auto-open Stack/Chain drawer when items appear
+  const prevStackLen = useRef(stack.length);
+  useEffect(() => {
+    if (stack.length > prevStackLen.current) setStackOpen(true);
+    prevStackLen.current = stack.length;
+  }, [stack.length]);
+
+  const toggleDim = (dim: boolean) => {
+    setDimArtwork(dim);
+    try { localStorage.setItem("deckbound.playmat.dim", dim ? "1" : "0"); } catch { /* ignore */ }
+  };
+
+  // Keep inspected card synced with latest table state
+  const liveInspected = useMemo<InspectTarget | null>(() => {
+    if (!inspected) return null;
+    if (!inspected.entry || !inspected.zone) return inspected;
+    const id = inspected.entry.instance_id;
+    if (inspected.zone.startsWith("bf:")) {
+      const bf = battlefields.find((b) => b.id === inspected.zone!.slice(3));
+      const found = bf?.cards.find((c) => c.instance_id === id);
+      if (found) return { ...inspected, entry: found, card: found.card };
+    }
+    for (const s of table.seats) {
+      for (const [z, zData] of Object.entries(s.zones ?? {})) {
+        const found = zData.cards?.find((c) => c.instance_id === id);
+        if (found) {
+          return {
+            card: found.card,
+            entry: found,
+            zone: z,
+            seat: s.seat,
+            mine: s.seat === table.your_seat,
+          };
+        }
+      }
+    }
+    for (const bf of battlefields) {
+      const found = bf.cards.find((c) => c.instance_id === id);
+      if (found) {
+        return {
+          card: found.card,
+          entry: found,
+          zone: `bf:${bf.id}`,
+          seat: found.controller_seat ?? found.owner_seat,
+          mine: (found.controller_seat ?? found.owner_seat) === table.your_seat,
+        };
+      }
+    }
+    return { card: inspected.card, mine: false };
+  }, [inspected, table.seats, table.your_seat, battlefields]);
+
+  const clearHover = useCallback(() => {
+    if (hoverTimer.current != null) {
+      window.clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+    setHover(null);
+  }, []);
+
+  const pinInspect = useCallback((target: InspectTarget) => {
+    clearHover();
+    setInspected(target);
+  }, [clearHover]);
+
+  const handleHoverStart = useCallback((e: React.MouseEvent, card: TableCardInfo, entry?: TableCard) => {
+    if (dragging) return;
+    if (liveInspected && !stackOpen && (
+      (entry && liveInspected.entry?.instance_id === entry.instance_id) ||
+      (!entry && liveInspected.card.id === card.id)
+    )) return;
+    if (hoverTimer.current != null) window.clearTimeout(hoverTimer.current);
+    const drawerVisible = Boolean(liveInspected || stackOpen);
+    const side: "left" | "right" = drawerVisible || e.clientX > window.innerWidth / 2 ? "left" : "right";
+    hoverTimer.current = window.setTimeout(() => {
+      setHover({ card, entry, side });
+    }, 180);
+  }, [dragging, liveInspected, stackOpen]);
+
+  useEffect(() => () => {
+    if (hoverTimer.current != null) window.clearTimeout(hoverTimer.current);
+  }, []);
+
+  // Global keyboard shortcuts (Escape closes drawers, D draws 1)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "Escape") {
+        setInspected(null);
+        setStackOpen(false);
+        setPlaymatOpen(false);
+        setLogOpen(false);
+        setPileModal(null);
+        setMulliganOpen(false);
+        clearHover();
+      } else if (!inInput && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z" && live) {
+        if (e.shiftKey && table.can_redo) {
+          e.preventDefault();
+          send({ type: "redo" });
+        } else if (!e.shiftKey && table.can_undo) {
+          e.preventDefault();
+          send({ type: "undo" });
+        }
+      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "d" || e.key === "D") && live) {
+        if ((own?.zones?.[main]?.count ?? 0) > 0) {
+          e.preventDefault();
+          send({ type: "draw", count: 1 });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [live, own, main, send, clearHover, table.can_undo, table.can_redo]);
+
+  const act = (action: TableAction) => {
+    if (live) send(action);
+  };
+
+  const handleDropTo = (e: React.DragEvent, targetZone: string, row?: "front" | "back") => {
+    e.preventDefault();
+    setDropZone(null);
+    const raw = e.dataTransfer.getData("application/x-deckbound-card");
+    const payload: DragPayload | null = raw ? JSON.parse(raw) : dragging;
+    setDragging(null);
+    if (!payload || !live) return;
+
+    if (targetZone === "__stack__") {
+      if (payload.cardId) {
+        act({ type: "push_stack", from_zone: payload.fromZone, card_id: payload.cardId });
+      }
+      return;
+    }
+
+    if (payload.fromZone === targetZone && !row) return;
+    act({
+      type: "move",
+      from_zone: payload.fromZone,
+      to_zone: targetZone,
+      ...(payload.cardId ? { card_id: payload.cardId } : {}),
+      position: "bottom",
+      ...(row ? { row } : {}),
+    });
+  };
+
+  const dropProps = (zoneKey: string, targetZone: string, row?: "front" | "back") => ({
+    onDragOver: (e: React.DragEvent) => {
+      if (!dragging || !live) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (dropZone !== zoneKey) setDropZone(zoneKey);
+    },
+    onDragLeave: (e: React.DragEvent) => {
+      if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+      if (dropZone === zoneKey) setDropZone(null);
+    },
+    onDrop: (e: React.DragEvent) => handleDropTo(e, targetZone, row),
+  });
+
+  const activeMat = playmatOption(own?.playmat ?? table.playmat, table.game);
+  const zones = own?.zones ?? {};
+  const hand = zones.hand?.cards ?? [];
+  const activeSeat = table.seats.find((s) => s.seat === turn?.active_seat);
+  const isMyTurn = turn?.active_seat === table.your_seat;
+  const prioritySeat = table.seats.find((s) => s.seat === turn?.priority_seat);
+  const isMyPriority = turn?.priority_seat === table.your_seat;
+
+  const destinationOptions = useMemo(() => {
+    const base = Object.keys(zones).map((z) => ({ id: z, label: zoneLabel(z) }));
+    if (table.game === "riftbound") {
+      for (const bf of battlefields) {
+        base.unshift({ id: `bf:${bf.id}`, label: `Battlefield: ${bf.name}` });
+      }
+    }
+    return base;
+  }, [zones, table.game, battlefields]);
+
+  const untapAll = () => {
+    if (!own || !live) return;
+    const zonesToUntap = table.game === "magic" ? ["battlefield"] : ["board", "runes", "legend", "champion"];
+    for (const z of zonesToUntap) {
+      for (const c of own.zones?.[z]?.cards ?? []) {
+        if (c.tapped) act({ type: "tap", zone: z, card_id: c.instance_id, tapped: false });
+      }
+    }
+    if (table.game === "riftbound") {
+      for (const bf of battlefields) {
+        for (const c of bf.cards) {
+          if (c.tapped && (c.controller_seat ?? c.owner_seat) === table.your_seat) {
+            act({ type: "tap", zone: `bf:${bf.id}`, card_id: c.instance_id, tapped: false });
+          }
+        }
+      }
+    }
+  };
+
+  const renderMagicBattlefield = (seat: TableSeat, mine: boolean) => {
+    const cards = seat.zones?.battlefield?.cards ?? [];
+    const frontCards = cards.filter((c) => (c.row ?? ((c.card.type ?? "").toLowerCase().includes("land") ? "back" : "front")) !== "back");
+    const backCards = cards.filter((c) => (c.row ?? ((c.card.type ?? "").toLowerCase().includes("land") ? "back" : "front")) === "back");
+
+    const frontLane = (
+      <div
+        className={`tt-magic-lane ${mine && dragging ? "is-drop-ready" : ""} ${dropZone === `${seat.seat}:front` ? "is-drop-over" : ""}`}
+        {...(mine ? dropProps(`${seat.seat}:front`, "battlefield", "front") : {})}
+      >
+        <span className="tt-lane-tag">{mine ? "Your creatures & permanents" : `${seat.display_name} · permanents`}</span>
+        <div className="tt-card-row">
+          {frontCards.length === 0
+            ? <span className="tt-lane-empty">{mine ? "Drag cards here to play onto the battlefield" : "No permanents"}</span>
+            : frontCards.map((entry) => (
+              <TableCardTile
+                key={entry.instance_id}
+                entry={entry}
+                zone="battlefield"
+                mine={mine}
+                live={live}
+                game="magic"
+                compact={!mine}
+                selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                onInspect={() => pinInspect({ card: entry.card, entry, zone: "battlefield", seat: seat.seat, mine })}
+                onTap={mine ? () => act({ type: "tap", zone: "battlefield", card_id: entry.instance_id, tapped: !entry.tapped }) : undefined}
+                onHoverStart={handleHoverStart}
+                onHoverEnd={clearHover}
+                onDragStartCard={mine ? setDragging : undefined}
+                onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+              />
+            ))}
+        </div>
+      </div>
+    );
+
+    const backLane = (
+      <div
+        className={`tt-magic-lane tt-magic-lands ${mine && dragging ? "is-drop-ready" : ""} ${dropZone === `${seat.seat}:back` ? "is-drop-over" : ""}`}
+        {...(mine ? dropProps(`${seat.seat}:back`, "battlefield", "back") : {})}
+      >
+        <span className="tt-lane-tag">{mine ? "Your lands" : `${seat.display_name} · lands`}</span>
+        <div className="tt-card-row">
+          {backCards.length === 0
+            ? <span className="tt-lane-empty">{mine ? "Drop lands here" : "No lands"}</span>
+            : backCards.map((entry) => (
+              <TableCardTile
+                key={entry.instance_id}
+                entry={entry}
+                zone="battlefield"
+                mine={mine}
+                live={live}
+                game="magic"
+                compact={!mine}
+                selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                onInspect={() => pinInspect({ card: entry.card, entry, zone: "battlefield", seat: seat.seat, mine })}
+                onTap={mine ? () => act({ type: "tap", zone: "battlefield", card_id: entry.instance_id, tapped: !entry.tapped }) : undefined}
+                onHoverStart={handleHoverStart}
+                onHoverEnd={clearHover}
+                onDragStartCard={mine ? setDragging : undefined}
+                onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+              />
+            ))}
+        </div>
+      </div>
+    );
+
+    return mine ? <>{frontLane}{backLane}</> : <>{backLane}{frontLane}</>;
+  };
+
+  const renderOpponentStrip = (seat: TableSeat) => {
+    const oppZones = seat.zones ?? {};
+    const isOppTurn = turn?.active_seat === seat.seat;
+    const handCount = oppZones.hand?.count ?? 0;
+    const revealedHand = oppZones.hand?.cards ?? [];
+    const gyZone = table.game === "magic" ? "graveyard" : "trash";
+    const gyCards = oppZones[gyZone]?.cards ?? [];
+    const oppMat = playmatOption(seat.playmat ?? table.playmat, table.game);
+
+    return (
+      <section
+        key={seat.seat}
+        className={`tt-opponent-card ${isOppTurn ? "is-active-turn" : ""}`}
+        style={oppMat.img ? { "--opp-mat": `url(${oppMat.img})` } as React.CSSProperties : undefined}
+      >
+        <div className="tt-seat-meta">
+          <div className="tt-seat-id">
+            <Avatar id={`seat-${seat.seat}`} name={seat.display_name} />
+            <div>
+              <strong>{seat.display_name}</strong>
+              <small>Seat {seat.seat}{seat.deck ? ` · ${seat.deck.name}` : ""}</small>
+            </div>
+          </div>
+          <div className="tt-seat-stats">
+            {isOppTurn && <span className="chip good">Active turn</span>}
+            <span className="tt-life-badge">
+              <small>{table.game === "riftbound" ? "Pts" : "Life"}</small>
+              <b>{seat.life ?? 0}</b>
+            </span>
+            <span className="chip">Hand {handCount}</span>
+            <span className="chip">{zoneLabel(main)} {oppZones[main]?.count ?? 0}</span>
+          </div>
+        </div>
+
+        {table.game === "riftbound" ? (
+          <div className="tt-opp-riftbound">
+            <div className="tt-opp-identity">
+              {(["legend", "champion"] as const).map((z) => {
+                const c = oppZones[z]?.cards?.[0];
+                return c ? (
+                  <TableCardTile
+                    key={c.instance_id}
+                    entry={c}
+                    zone={z}
+                    mine={false}
+                    live={live}
+                    game="riftbound"
+                    compact
+                    selected={liveInspected?.entry?.instance_id === c.instance_id}
+                    onInspect={() => pinInspect({ card: c.card, entry: c, zone: z, seat: seat.seat, mine: false })}
+                    onHoverStart={handleHoverStart}
+                    onHoverEnd={clearHover}
+                  />
+                ) : <div key={z} className="tt-empty-slot">{z === "legend" ? "Legend" : "Champ"}</div>;
+              })}
+            </div>
+            <div className="tt-opp-base">
+              <span className="tt-lane-tag">Base ({oppZones.board?.count ?? 0})</span>
+              <div className="tt-card-row">
+                {(oppZones.board?.cards ?? []).length === 0
+                  ? <span className="tt-lane-empty">No units at base</span>
+                  : (oppZones.board?.cards ?? []).map((entry) => (
+                    <TableCardTile
+                      key={entry.instance_id}
+                      entry={entry}
+                      zone="board"
+                      mine={false}
+                      live={live}
+                      game="riftbound"
+                      compact
+                      selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                      onInspect={() => pinInspect({ card: entry.card, entry, zone: "board", seat: seat.seat, mine: false })}
+                      onHoverStart={handleHoverStart}
+                      onHoverEnd={clearHover}
+                    />
+                  ))}
+              </div>
+            </div>
+            <div className="tt-opp-piles">
+              <span className="chip">Runes {oppZones.runes?.count ?? 0}</span>
+              <span className="chip">Rune deck {oppZones.rune_deck?.count ?? 0}</span>
+              <button type="button" className="tt-mini-btn" onClick={() => setPileModal({ seat, zone: "trash" })}>
+                Trash ({gyCards.length})
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="tt-opp-magic">
+            {renderMagicBattlefield(seat, false)}
+            <div className="tt-opp-piles">
+              {table.format === "commander" && (oppZones.command_zone?.cards ?? []).map((c) => (
+                <TableCardTile
+                  key={c.instance_id}
+                  entry={c}
+                  zone="command_zone"
+                  mine={false}
+                  live={live}
+                  game="magic"
+                  compact
+                  selected={liveInspected?.entry?.instance_id === c.instance_id}
+                  onInspect={() => pinInspect({ card: c.card, entry: c, zone: "command_zone", seat: seat.seat, mine: false })}
+                  onHoverStart={handleHoverStart}
+                  onHoverEnd={clearHover}
+                />
+              ))}
+              <button type="button" className="tt-mini-btn" onClick={() => setPileModal({ seat, zone: "graveyard" })}>
+                Graveyard ({gyCards.length})
+              </button>
+              <button type="button" className="tt-mini-btn" onClick={() => setPileModal({ seat, zone: "exile" })}>
+                Exile ({oppZones.exile?.count ?? 0})
+              </button>
+            </div>
+          </div>
+        )}
+
+        {revealedHand.length > 0 && (
+          <div className="tt-opp-revealed">
+            <span className="tt-lane-tag">Revealed from hand</span>
+            <div className="tt-card-row">
+              {revealedHand.map((entry) => (
+                <TableCardTile
+                  key={entry.instance_id}
+                  entry={entry}
+                  zone="hand"
+                  mine={false}
+                  live={live}
+                  game={table.game}
+                  compact
+                  selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                  onInspect={() => pinInspect({ card: entry.card, entry, zone: "hand", seat: seat.seat, mine: false })}
+                  onHoverStart={handleHoverStart}
+                  onHoverEnd={clearHover}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  };
+
+  return (
+    <div
+      className={`tt-surface tt-game-${table.game} ${activeMat.img ? "has-art-mat" : "has-felt-mat"} ${dimArtwork ? "is-dimmed" : ""} ${liveInspected || stackOpen ? "has-drawer" : ""}`}
+      style={activeMat.img ? { "--table-mat": `url(${activeMat.img})` } as React.CSSProperties : undefined}
+    >
+      {/* Top Toolbar: Turn, Phases, Stack/Chain pill, Playmat, Activity */}
+      <div className="tt-turnbar">
+        <div className="tt-turn-left">
+          {turn && (
+            <>
+              <span className={`chip ${isMyTurn ? "good" : "gold"}`}>
+                {isMyTurn ? "Your turn" : `${activeSeat?.display_name ?? "Opponent"}'s turn`} · T{turn.number}
+              </span>
+              <div className="tt-phases" role="group" aria-label="Turn phase">
+                {phases.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`tt-phase-btn ${turn.phase === p.id ? "is-current" : ""}`}
+                    disabled={!live}
+                    onClick={() => act({ type: "set_phase", phase: p.id })}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              {table.game === "riftbound" && (
+                <button
+                  type="button"
+                  className={`tt-phase-btn ${turn.showdown ? "is-showdown" : ""}`}
+                  disabled={!live}
+                  onClick={() => act({ type: "set_showdown", active: !turn.showdown })}
+                >
+                  {turn.showdown ? "Showdown active" : "Showdown"}
+                </button>
+              )}
+              <button
+                type="button"
+                className="primary tt-pass-turn"
+                disabled={!live}
+                onClick={() => act({ type: "pass_turn" })}
+              >
+                Pass turn
+              </button>
+            </>
+          )}
+        </div>
+
+        <div className="tt-turn-right">
+          <div className="btns" role="group" aria-label="Undo and redo">
+            <button
+              type="button"
+              disabled={!live || !table.can_undo}
+              title={table.can_undo ? `Undo ${table.undo_label ?? "last action"} (Ctrl/⌘+Z)` : "Nothing to undo (locks after a draw, reveal, or opponent action)"}
+              onClick={() => act({ type: "undo" })}
+            >
+              Undo
+            </button>
+            <button
+              type="button"
+              disabled={!live || !table.can_redo}
+              title={table.can_redo ? `Redo ${table.redo_label ?? "action"} (Ctrl/⌘+Shift+Z)` : "Nothing to redo"}
+              onClick={() => act({ type: "redo" })}
+            >
+              Redo
+            </button>
+          </div>
+          <div
+            className={`tt-stack-pill ${stack.length > 0 ? "is-active" : ""} ${dragging ? "is-drop-ready" : ""} ${dropZone === "__stack__" ? "is-drop-over" : ""}`}
+            {...dropProps("__stack__", "__stack__")}
+          >
+            <button type="button" onClick={() => setStackOpen((v) => !v)}>
+              <span>{stackName}</span>
+              <span className="tt-stack-count">{stack.length}</span>
+            </button>
+          </div>
+          <button type="button" onClick={() => setPlaymatOpen(true)}>Playmat</button>
+          <button type="button" onClick={() => setLogOpen((v) => !v)}>Activity ({log.length})</button>
+        </div>
+      </div>
+
+      <div className="tt-stage-wrap">
+        <div className="tt-stage">
+          {/* Opponent Band */}
+          <div className={`tt-opponents tt-opp-count-${Math.min(opponents.length, 3)}`}>
+            {opponents.map(renderOpponentStrip)}
+          </div>
+
+          {/* Center Arena: Riftbound Shared Battlefields OR Magic Your Battlefield */}
+          {table.game === "riftbound" ? (
+            <section className="tt-arena" aria-label="Shared battlefields">
+              <div className="tt-arena-head">
+                <span className="table-eyebrow">Shared battlefields</span>
+                <span className="tt-arena-rule" aria-hidden="true" />
+                <span className="muted">Drag units from your Base onto a battlefield to contest or hold it</span>
+              </div>
+              <div className="tt-battlefields">
+                {battlefields.map((bf: TableBattlefield) => {
+                  const zoneId = `bf:${bf.id}`;
+                  const oppUnits = bf.cards.filter((c) => (c.controller_seat ?? c.owner_seat) !== table.your_seat);
+                  const myUnits = bf.cards.filter((c) => (c.controller_seat ?? c.owner_seat) === table.your_seat);
+                  const ctrlSeat = table.seats.find((s) => s.seat === bf.controller_seat);
+                  const isMineCtrl = bf.controller_seat === table.your_seat;
+                  return (
+                    <div
+                      key={bf.id}
+                      className={`tt-bf-location ${bf.contested ? "is-contested" : ""} ${dragging ? "is-drop-ready" : ""} ${dropZone === zoneId ? "is-drop-over" : ""}`}
+                      style={bf.card?.img_url ? { "--bf-art": `url(${bf.card.img_url})` } as React.CSSProperties : undefined}
+                      {...dropProps(zoneId, zoneId)}
+                    >
+                      <div
+                        className="tt-bf-info"
+                        onMouseEnter={(e) => bf.card && handleHoverStart(e, bf.card)}
+                        onMouseLeave={clearHover}
+                        onClick={() => bf.card && pinInspect({ card: bf.card, mine: false })}
+                      >
+                        <div className="tt-bf-title-row">
+                          <h3>{bf.name}</h3>
+                          {bf.contested && <span className="chip gold">Contested</span>}
+                        </div>
+                        {bf.card?.text && <div className="tt-bf-text"><CardText text={bf.card.text} /></div>}
+                        <div className="tt-bf-controls">
+                          <span className={`chip ${isMineCtrl ? "good" : ""}`}>
+                            {ctrlSeat ? (isMineCtrl ? "You control" : `${ctrlSeat.display_name} controls`) : "Unclaimed"}
+                          </span>
+                          <button
+                            type="button"
+                            className="tt-mini-btn"
+                            disabled={!live}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              act({
+                                type: "claim_battlefield",
+                                battlefield_id: bf.id,
+                                controller_seat: isMineCtrl ? null : table.your_seat,
+                              });
+                            }}
+                          >
+                            {isMineCtrl ? "Clear" : "Claim"}
+                          </button>
+                          <button
+                            type="button"
+                            className="tt-mini-btn"
+                            disabled={!live}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              act({
+                                type: "claim_battlefield",
+                                battlefield_id: bf.id,
+                                controller_seat: bf.controller_seat,
+                                contested: !bf.contested,
+                              });
+                            }}
+                          >
+                            {bf.contested ? "Uncontest" : "Contest"}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="tt-bf-lanes">
+                        <div className="tt-bf-lane">
+                          <small>Opposing units ({oppUnits.length})</small>
+                          <div className="tt-card-row">
+                            {oppUnits.length === 0
+                              ? <span className="tt-lane-empty">None</span>
+                              : oppUnits.map((entry) => (
+                                <TableCardTile
+                                  key={entry.instance_id}
+                                  entry={entry}
+                                  zone={zoneId}
+                                  mine={false}
+                                  live={live}
+                                  game="riftbound"
+                                  compact
+                                  selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                                  onInspect={() => pinInspect({ card: entry.card, entry, zone: zoneId, seat: entry.controller_seat, mine: false })}
+                                  onHoverStart={handleHoverStart}
+                                  onHoverEnd={clearHover}
+                                />
+                              ))}
+                          </div>
+                        </div>
+                        <div className="tt-bf-lane">
+                          <small>Your units ({myUnits.length})</small>
+                          <div className="tt-card-row">
+                            {myUnits.length === 0
+                              ? <span className="tt-lane-empty">Drop units here</span>
+                              : myUnits.map((entry) => (
+                                <TableCardTile
+                                  key={entry.instance_id}
+                                  entry={entry}
+                                  zone={zoneId}
+                                  mine
+                                  live={live}
+                                  game="riftbound"
+                                  selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                                  onInspect={() => pinInspect({ card: entry.card, entry, zone: zoneId, seat: table.your_seat, mine: true })}
+                                  onTap={() => act({ type: "tap", zone: zoneId, card_id: entry.instance_id, tapped: !entry.tapped })}
+                                  onHoverStart={handleHoverStart}
+                                  onHoverEnd={clearHover}
+                                  onDragStartCard={setDragging}
+                                  onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                                />
+                              ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : own && (
+            <section className="tt-arena tt-magic-arena" aria-label="Your battlefield">
+              {renderMagicBattlefield(own, true)}
+            </section>
+          )}
+
+          {/* Your Near-Edge Mat */}
+          {own && (
+            <section className={`tt-self-mat ${isMyTurn ? "is-active-turn" : ""}`} aria-label="Your playmat">
+              <div className="tt-self-head">
+                <div className="tt-seat-id">
+                  <Avatar id={`seat-${own.seat}`} name={own.display_name} />
+                  <div>
+                    <strong>{own.display_name} <span className="muted">(You)</span></strong>
+                    <small>Seat {own.seat}{own.deck ? ` · ${own.deck.name}` : ""}</small>
+                  </div>
+                </div>
+                <div className="tt-self-controls">
+                  <div className="tt-life-control" aria-label={table.game === "riftbound" ? "Victory points" : "Life total"}>
+                    <small>{table.game === "riftbound" ? "Points" : "Life"}</small>
+                    <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 1 })}>−1</button>
+                    <b>{own.life ?? 0}</b>
+                    <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 1 })}>+1</button>
+                    {table.game === "magic" && (
+                      <>
+                        <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) - 5 })}>−5</button>
+                        <button type="button" disabled={!live} onClick={() => act({ type: "life", value: (own.life ?? 0) + 5 })}>+5</button>
+                      </>
+                    )}
+                  </div>
+                  <button type="button" disabled={!live} onClick={untapAll}>
+                    {table.game === "riftbound" ? "Ready all" : "Untap all"}
+                  </button>
+                  <button type="button" disabled={!live || !(zones[main]?.count)} onClick={() => act({ type: "shuffle", zone: main })}>
+                    Shuffle
+                  </button>
+                </div>
+              </div>
+
+              {table.game === "riftbound" ? (
+                <div className="tt-self-riftbound">
+                  {/* Identity: Legend + Chosen Champion */}
+                  <div className="tt-zone-box tt-identity-box">
+                    <span className="tt-lane-tag">Legend &amp; Champion</span>
+                    <div className="tt-card-row">
+                      {(["legend", "champion"] as const).map((z) => {
+                        const cards = zones[z]?.cards ?? [];
+                        return (
+                          <div
+                            key={z}
+                            className={`tt-slot-drop ${dragging ? "is-drop-ready" : ""} ${dropZone === z ? "is-drop-over" : ""}`}
+                            {...dropProps(z, z)}
+                          >
+                            {cards.length === 0 ? (
+                              <div className="tt-empty-slot">{z === "legend" ? "Legend" : "Champion"}</div>
+                            ) : cards.map((entry) => (
+                              <TableCardTile
+                                key={entry.instance_id}
+                                entry={entry}
+                                zone={z}
+                                mine
+                                live={live}
+                                game="riftbound"
+                                selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                                onInspect={() => pinInspect({ card: entry.card, entry, zone: z, seat: own.seat, mine: true })}
+                                onTap={() => act({ type: "tap", zone: z, card_id: entry.instance_id, tapped: !entry.tapped })}
+                                onHoverStart={handleHoverStart}
+                                onHoverEnd={clearHover}
+                                onDragStartCard={setDragging}
+                                onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                              />
+                            ))}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Base */}
+                  <div
+                    className={`tt-zone-box tt-base-box ${dragging ? "is-drop-ready" : ""} ${dropZone === "board" ? "is-drop-over" : ""}`}
+                    {...dropProps("board", "board")}
+                  >
+                    <span className="tt-lane-tag">Base ({zones.board?.count ?? 0})</span>
+                    <div className="tt-card-row">
+                      {(zones.board?.cards ?? []).length === 0
+                        ? <span className="tt-lane-empty">Drag units or gear here from your hand</span>
+                        : (zones.board?.cards ?? []).map((entry) => (
+                          <TableCardTile
+                            key={entry.instance_id}
+                            entry={entry}
+                            zone="board"
+                            mine
+                            live={live}
+                            game="riftbound"
+                            selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                            onInspect={() => pinInspect({ card: entry.card, entry, zone: "board", seat: own.seat, mine: true })}
+                            onTap={() => act({ type: "tap", zone: "board", card_id: entry.instance_id, tapped: !entry.tapped })}
+                            onHoverStart={handleHoverStart}
+                            onHoverEnd={clearHover}
+                            onDragStartCard={setDragging}
+                            onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                          />
+                        ))}
+                    </div>
+                  </div>
+
+                  {/* Runes + Rune Pool */}
+                  <div
+                    className={`tt-zone-box tt-runes-box ${dragging ? "is-drop-ready" : ""} ${dropZone === "runes" ? "is-drop-over" : ""}`}
+                    {...dropProps("runes", "runes")}
+                  >
+                    <div className="tt-runes-head">
+                      <span className="tt-lane-tag">Runes ({zones.runes?.count ?? 0})</span>
+                      <div className="tt-rune-pool">
+                        <span>Energy</span>
+                        <button type="button" className="tt-mini-btn" disabled={!live}
+                          onClick={() => act({ type: "rune_pool", energy: Math.max(0, (own.rune_pool?.energy ?? 0) - 1) })}>−</button>
+                        <b>{own.rune_pool?.energy ?? 0}</b>
+                        <button type="button" className="tt-mini-btn" disabled={!live}
+                          onClick={() => act({ type: "rune_pool", energy: (own.rune_pool?.energy ?? 0) + 1 })}>+</button>
+                        <button
+                          type="button"
+                          className="tt-mini-btn"
+                          disabled={!live || !(zones.rune_deck?.count)}
+                          onClick={() => act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom" })}
+                        >
+                          Channel
+                        </button>
+                      </div>
+                    </div>
+                    <div className="tt-card-row">
+                      {(zones.runes?.cards ?? []).length === 0
+                        ? <span className="tt-lane-empty">Click Channel or drag from Rune deck</span>
+                        : (zones.runes?.cards ?? []).map((entry) => (
+                          <TableCardTile
+                            key={entry.instance_id}
+                            entry={entry}
+                            zone="runes"
+                            mine
+                            live={live}
+                            game="riftbound"
+                            compact
+                            selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                            onInspect={() => pinInspect({ card: entry.card, entry, zone: "runes", seat: own.seat, mine: true })}
+                            onTap={() => act({ type: "tap", zone: "runes", card_id: entry.instance_id, tapped: !entry.tapped })}
+                            onHoverStart={handleHoverStart}
+                            onHoverEnd={clearHover}
+                            onDragStartCard={setDragging}
+                            onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                          />
+                        ))}
+                    </div>
+                  </div>
+
+                  {/* Piles: Rune deck, Main deck, Trash, Banishment */}
+                  <div className="tt-piles-dock">
+                    <PileStack
+                      label="Rune deck"
+                      count={zones.rune_deck?.count ?? 0}
+                      faceDown
+                      zone="rune_deck"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "rune_deck"}
+                      onClick={() => (zones.rune_deck?.count ?? 0) > 0 && act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom" })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      {...{
+                        onDragOverZone: dropProps("rune_deck", "rune_deck").onDragOver,
+                        onDragLeaveZone: dropProps("rune_deck", "rune_deck").onDragLeave,
+                        onDropZone: dropProps("rune_deck", "rune_deck").onDrop,
+                      }}
+                    />
+                    <PileStack
+                      label="Main deck"
+                      count={zones.deck?.count ?? 0}
+                      faceDown
+                      zone="deck"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "deck"}
+                      onClick={() => (zones.deck?.count ?? 0) > 0 && act({ type: "draw", count: 1 })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      {...{
+                        onDragOverZone: dropProps("deck", "deck").onDragOver,
+                        onDragLeaveZone: dropProps("deck", "deck").onDragLeave,
+                        onDropZone: dropProps("deck", "deck").onDrop,
+                      }}
+                    />
+                    <PileStack
+                      label="Trash"
+                      count={zones.trash?.count ?? 0}
+                      topCard={zones.trash?.cards?.[zones.trash.cards.length - 1]}
+                      zone="trash"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "trash"}
+                      onClick={() => setPileModal({ seat: own, zone: "trash" })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      onHoverStart={handleHoverStart}
+                      onHoverEnd={clearHover}
+                      {...{
+                        onDragOverZone: dropProps("trash", "trash").onDragOver,
+                        onDragLeaveZone: dropProps("trash", "trash").onDragLeave,
+                        onDropZone: dropProps("trash", "trash").onDrop,
+                      }}
+                    />
+                    <PileStack
+                      label="Banished"
+                      count={zones.banishment?.count ?? 0}
+                      topCard={zones.banishment?.cards?.[zones.banishment.cards.length - 1]}
+                      zone="banishment"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "banishment"}
+                      onClick={() => setPileModal({ seat: own, zone: "banishment" })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      onHoverStart={handleHoverStart}
+                      onHoverEnd={clearHover}
+                      {...{
+                        onDragOverZone: dropProps("banishment", "banishment").onDragOver,
+                        onDragLeaveZone: dropProps("banishment", "banishment").onDragLeave,
+                        onDropZone: dropProps("banishment", "banishment").onDrop,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="tt-self-magic">
+                  {table.format === "commander" && (
+                    <div
+                      className={`tt-zone-box tt-cmd-box ${dragging ? "is-drop-ready" : ""} ${dropZone === "command_zone" ? "is-drop-over" : ""}`}
+                      {...dropProps("command_zone", "command_zone")}
+                    >
+                      <span className="tt-lane-tag">Command zone</span>
+                      <div className="tt-card-row">
+                        {(zones.command_zone?.cards ?? []).length === 0
+                          ? <span className="tt-lane-empty">Empty</span>
+                          : (zones.command_zone?.cards ?? []).map((entry) => (
+                            <TableCardTile
+                              key={entry.instance_id}
+                              entry={entry}
+                              zone="command_zone"
+                              mine
+                              live={live}
+                              game="magic"
+                              selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                              onInspect={() => pinInspect({ card: entry.card, entry, zone: "command_zone", seat: own.seat, mine: true })}
+                              onHoverStart={handleHoverStart}
+                              onHoverEnd={clearHover}
+                              onDragStartCard={setDragging}
+                              onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                            />
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="tt-piles-dock tt-magic-piles">
+                    <PileStack
+                      label="Library"
+                      count={zones.library?.count ?? 0}
+                      faceDown
+                      zone="library"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "library"}
+                      onClick={() => (zones.library?.count ?? 0) > 0 && act({ type: "draw", count: 1 })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      {...{
+                        onDragOverZone: dropProps("library", "library").onDragOver,
+                        onDragLeaveZone: dropProps("library", "library").onDragLeave,
+                        onDropZone: dropProps("library", "library").onDrop,
+                      }}
+                    />
+                    <PileStack
+                      label="Graveyard"
+                      count={zones.graveyard?.count ?? 0}
+                      topCard={zones.graveyard?.cards?.[zones.graveyard.cards.length - 1]}
+                      zone="graveyard"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "graveyard"}
+                      onClick={() => setPileModal({ seat: own, zone: "graveyard" })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      onHoverStart={handleHoverStart}
+                      onHoverEnd={clearHover}
+                      {...{
+                        onDragOverZone: dropProps("graveyard", "graveyard").onDragOver,
+                        onDragLeaveZone: dropProps("graveyard", "graveyard").onDragLeave,
+                        onDropZone: dropProps("graveyard", "graveyard").onDrop,
+                      }}
+                    />
+                    <PileStack
+                      label="Exile"
+                      count={zones.exile?.count ?? 0}
+                      topCard={zones.exile?.cards?.[zones.exile.cards.length - 1]}
+                      zone="exile"
+                      mine
+                      live={live}
+                      dragActive={!!dragging}
+                      isOver={dropZone === "exile"}
+                      onClick={() => setPileModal({ seat: own, zone: "exile" })}
+                      onDragStartTop={setDragging}
+                      onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                      onHoverStart={handleHoverStart}
+                      onHoverEnd={clearHover}
+                      {...{
+                        onDragOverZone: dropProps("exile", "exile").onDragOver,
+                        onDragLeaveZone: dropProps("exile", "exile").onDragLeave,
+                        onDropZone: dropProps("exile", "exile").onDrop,
+                      }}
+                    />
+                    {(zones.sideboard?.count ?? 0) > 0 && (
+                      <PileStack
+                        label="Sideboard"
+                        count={zones.sideboard?.count ?? 0}
+                        topCard={zones.sideboard?.cards?.[0]}
+                        zone="sideboard"
+                        mine
+                        live={live}
+                        dragActive={!!dragging}
+                        isOver={dropZone === "sideboard"}
+                        onClick={() => setPileModal({ seat: own, zone: "sideboard" })}
+                        onDragStartTop={setDragging}
+                        onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                        onHoverStart={handleHoverStart}
+                        onHoverEnd={clearHover}
+                        {...{
+                          onDragOverZone: dropProps("sideboard", "sideboard").onDragOver,
+                          onDragLeaveZone: dropProps("sideboard", "sideboard").onDragLeave,
+                          onDropZone: dropProps("sideboard", "sideboard").onDrop,
+                        }}
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Docked Private Hand */}
+          {own && (
+            <section
+              className={`tt-hand-dock ${dragging ? "is-drop-ready" : ""} ${dropZone === "hand" ? "is-drop-over" : ""}`}
+              aria-label="Your hand"
+              {...dropProps("hand", "hand")}
+            >
+              <div className="tt-hand-meta">
+                <span className="table-eyebrow">Your hand ({hand.length})</span>
+                <p className="muted">Hover to read · Drag to play · Click to inspect</p>
+                <div className="tt-hand-actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={!live || !(zones[main]?.count)}
+                    onClick={() => act({ type: "draw", count: 1 })}
+                  >
+                    Draw (D)
+                  </button>
+                  <button type="button" disabled={!live} onClick={() => setMulliganOpen(true)}>
+                    Mulligan
+                  </button>
+                </div>
+              </div>
+              <div className="tt-hand-cards">
+                {hand.length === 0 ? (
+                  <span className="tt-lane-empty">Your hand is empty — click Draw or press D to draw from your {zoneLabel(main)}.</span>
+                ) : hand.map((entry) => (
+                  <TableCardTile
+                    key={entry.instance_id}
+                    entry={entry}
+                    zone="hand"
+                    mine
+                    live={live}
+                    game={table.game}
+                    selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                    onInspect={() => pinInspect({ card: entry.card, entry, zone: "hand", seat: own.seat, mine: true })}
+                    onHoverStart={handleHoverStart}
+                    onHoverEnd={clearHover}
+                    onDragStartCard={setDragging}
+                    onDragEndCard={() => { setDragging(null); setDropZone(null); }}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Shortcut footer */}
+          <footer className="tt-shortcuts">
+            <span><kbd>Hover</kbd> Enlarge card</span>
+            <span><kbd>Drag</kbd> Move / Cast</span>
+            <span><kbd>Double-click</kbd> or <kbd>T</kbd> {table.game === "riftbound" ? "Exhaust / Ready" : "Tap / Untap"}</span>
+            <span><kbd>D</kbd> Draw</span>
+            <span><kbd>Ctrl/⌘+Z</kbd> Undo</span>
+            <span><kbd>Esc</kbd> Close drawer</span>
+          </footer>
+        </div>
+
+        {/* Right-Side Pinned Drawer: Stack/Chain OR Card Inspector */}
+        {(stackOpen || liveInspected) && (
+          <aside className="tt-drawer" aria-label={stackOpen ? `${stackName} drawer` : "Card inspector"}>
+            <div className="tt-drawer-tabs">
+              {liveInspected && (
+                <button
+                  type="button"
+                  className={!stackOpen ? "is-active" : ""}
+                  onClick={() => setStackOpen(false)}
+                >
+                  Inspector
+                </button>
+              )}
+              <button
+                type="button"
+                className={stackOpen ? "is-active" : ""}
+                onClick={() => setStackOpen(true)}
+              >
+                {stackName} ({stack.length})
+              </button>
+              <button
+                type="button"
+                className="icon tt-drawer-close"
+                aria-label="Close drawer"
+                onClick={() => { setStackOpen(false); setInspected(null); }}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+
+            {stackOpen ? (
+              <div className="tt-stack-drawer">
+                <div className="tt-stack-status">
+                  <span className={`chip ${isMyPriority ? "good" : "gold"}`}>
+                    {isMyPriority ? "Your priority" : `Priority: ${prioritySeat?.display_name ?? "Opponent"}`}
+                  </span>
+                  <button type="button" disabled={!live} onClick={() => act({ type: "pass_priority" })}>
+                    Pass priority
+                  </button>
+                </div>
+
+                {stack.length === 0 ? (
+                  <p className="muted">
+                    Nothing on the {stackName.toLowerCase()} yet. Drag a card from your hand onto the <strong>{stackName}</strong> pill, or add an ability reminder below.
+                  </p>
+                ) : (
+                  <ol className="tt-stack-list">
+                    {[...stack].reverse().map((item, idx) => {
+                      const ctrl = table.seats.find((s) => s.seat === item.controller_seat);
+                      const isTop = idx === 0;
+                      return (
+                        <li key={item.id} className={`tt-stack-item ${item.countered ? "is-countered" : ""} ${isTop ? "is-top" : ""}`}>
+                          <div className="tt-stack-item-head">
+                            <span className="tt-stack-order">#{stack.length - idx}{isTop ? " · Top" : ""}</span>
+                            <strong>{item.label}</strong>
+                            {item.countered && <span className="chip bad">Countered</span>}
+                          </div>
+                          <small className="muted">
+                            {ctrl?.display_name ?? `Seat ${item.controller_seat}`}
+                            {item.passed_seats.length > 0 && ` · ${item.passed_seats.length}/${table.seats.length} passed`}
+                          </small>
+                          {item.card && (
+                            <button
+                              type="button"
+                              className="tt-stack-preview-btn"
+                              onMouseEnter={(e) => handleHoverStart(e, item.card!.card, item.card!)}
+                              onMouseLeave={clearHover}
+                              onClick={() => { pinInspect({ card: item.card!.card, entry: item.card!, mine: false }); setStackOpen(false); }}
+                            >
+                              View card text
+                            </button>
+                          )}
+                          <div className="tt-stack-item-actions">
+                            <button
+                              type="button"
+                              disabled={!live}
+                              onClick={() => act({ type: "counter_stack", stack_id: item.id, countered: !item.countered })}
+                            >
+                              {item.countered ? "Uncounter" : "Counter"}
+                            </button>
+                            <button
+                              type="button"
+                              className="primary"
+                              disabled={!live}
+                              onClick={() => act({ type: "resolve_stack", stack_id: item.id })}
+                            >
+                              Resolve
+                            </button>
+                            {item.card && (
+                              <button
+                                type="button"
+                                disabled={!live}
+                                onClick={() => act({ type: "resolve_stack", stack_id: item.id, to_zone: table.game === "magic" ? "graveyard" : "trash" })}
+                              >
+                                To {table.game === "magic" ? "graveyard" : "trash"}
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                )}
+
+                <form
+                  className="tt-stack-add"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!abilityText.trim() || !live) return;
+                    act({ type: "push_stack", label: abilityText.trim() });
+                    setAbilityText("");
+                  }}
+                >
+                  <input
+                    placeholder="Add trigger or ability note…"
+                    maxLength={80}
+                    value={abilityText}
+                    onChange={(e) => setAbilityText(e.target.value)}
+                  />
+                  <button type="submit" disabled={!live || !abilityText.trim()}>Add</button>
+                </form>
+              </div>
+            ) : liveInspected && (
+              <div className="tt-inspector">
+                <div className="tt-inspector-art">
+                  {liveInspected.card.img_url
+                    ? <img src={liveInspected.card.img_url} alt={liveInspected.card.name} />
+                    : <CardBack />}
+                </div>
+                <div className="tt-inspector-body">
+                  <h3>{liveInspected.card.name}</h3>
+                  <p className="muted tt-inspector-type">
+                    {[liveInspected.card.supertype, liveInspected.card.type].filter(Boolean).join(" · ")}
+                  </p>
+                  {liveInspected.card.domains && liveInspected.card.domains.length > 0 && (
+                    <Domains domains={liveInspected.card.domains} />
+                  )}
+                  {cardStatsSummary(liveInspected.card).length > 0 && (
+                    <div className="tt-inspector-stats">
+                      {cardStatsSummary(liveInspected.card).map((s) => <span key={s} className="chip">{s}</span>)}
+                    </div>
+                  )}
+                  {liveInspected.card.text && (
+                    <div className="tt-inspector-text"><CardText text={liveInspected.card.text} /></div>
+                  )}
+
+                  {liveInspected.mine && liveInspected.entry && liveInspected.zone && (
+                    <div className="tt-inspector-actions">
+                      <div className="tt-inspector-btns">
+                        <button
+                          type="button"
+                          disabled={!live}
+                          onClick={() => act({
+                            type: "tap",
+                            zone: liveInspected.zone!,
+                            card_id: liveInspected.entry!.instance_id,
+                            tapped: !liveInspected.entry!.tapped,
+                          })}
+                        >
+                          {table.game === "riftbound"
+                            ? (liveInspected.entry.tapped ? "Ready" : "Exhaust")
+                            : (liveInspected.entry.tapped ? "Untap" : "Tap")}
+                        </button>
+                        <button
+                          type="button"
+                          className="primary"
+                          disabled={!live}
+                          onClick={() => {
+                            act({
+                              type: "push_stack",
+                              from_zone: liveInspected.zone!,
+                              card_id: liveInspected.entry!.instance_id,
+                            });
+                            setStackOpen(true);
+                          }}
+                        >
+                          {table.game === "magic" ? "Cast to Stack" : "Play to Chain"}
+                        </button>
+                        {(liveInspected.zone === "hand" || liveInspected.zone === "sideboard") && (
+                          <button
+                            type="button"
+                            disabled={!live}
+                            onClick={() => act({
+                              type: "reveal",
+                              zone: liveInspected.zone!,
+                              card_id: liveInspected.entry!.instance_id,
+                              revealed: !liveInspected.entry!.revealed,
+                            })}
+                          >
+                            {liveInspected.entry.revealed ? "Hide" : "Reveal"}
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="tt-inspector-move">
+                        <Select
+                          label="Move to"
+                          value={moveDest}
+                          onChange={setMoveDest}
+                          options={destinationOptions}
+                        />
+                        <button
+                          type="button"
+                          disabled={!live}
+                          onClick={() => act({
+                            type: "move",
+                            from_zone: liveInspected.zone!,
+                            to_zone: moveDest,
+                            card_id: liveInspected.entry!.instance_id,
+                            position: "bottom",
+                          })}
+                        >
+                          Move
+                        </button>
+                      </div>
+
+                      <form
+                        className="tt-inspector-counter"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (!counterName.trim() || !live) return;
+                          act({
+                            type: "counter",
+                            name: counterName.trim(),
+                            value: counterVal,
+                            zone: liveInspected.zone!,
+                            card_id: liveInspected.entry!.instance_id,
+                          });
+                        }}
+                      >
+                        <input
+                          aria-label="Counter name"
+                          value={counterName}
+                          maxLength={32}
+                          onChange={(e) => setCounterName(e.target.value)}
+                        />
+                        <input
+                          aria-label="Counter value"
+                          type="number"
+                          value={counterVal}
+                          onChange={(e) => setCounterVal(Number(e.target.value))}
+                        />
+                        <button type="submit" disabled={!live}>Set</button>
+                      </form>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </aside>
+        )}
+      </div>
+
+      {/* Hover-to-Enlarge Card Preview */}
+      {hover && !dragging && (
+        <div
+          className={`tt-hover-preview tt-hover-${hover.side} ${hover.card.orientation === "landscape" ? "is-wide" : ""}`}
+          role="tooltip"
+          aria-hidden="true"
+        >
+          {hover.card.img_url && (
+            <img className="tt-hover-img" src={hover.card.img_url} alt="" />
+          )}
+          <div className="tt-hover-meta">
+            <strong>{hover.card.name}</strong>
+            {(hover.card.type || hover.card.supertype) && (
+              <small>{[hover.card.supertype, hover.card.type].filter(Boolean).join(" · ")}</small>
+            )}
+            {cardStatsSummary(hover.card).length > 0 && (
+              <div className="tt-hover-stats">
+                {cardStatsSummary(hover.card).map((s) => <span key={s} className="chip">{s}</span>)}
+              </div>
+            )}
+            {hover.card.text && <div className="tt-hover-text"><CardText text={hover.card.text} /></div>}
+          </div>
+        </div>
+      )}
+
+      {/* Playmat Picker Modal */}
+      {playmatOpen && (
+        <PlaymatPicker
+          game={table.game}
+          currentSeatMat={own?.playmat}
+          currentTableMat={table.playmat}
+          isHost={isHost}
+          dimArtwork={dimArtwork}
+          onToggleDim={toggleDim}
+          onSelect={(pm, scope) => act({ type: "set_playmat", playmat: pm, scope })}
+          onClose={() => setPlaymatOpen(false)}
+        />
+      )}
+
+      {/* Pile Viewer Modal (Graveyard / Trash / Exile / Banishment / Sideboard) */}
+      {pileModal && (
+        <Modal onClose={() => setPileModal(null)} label={`${pileModal.seat.display_name} · ${zoneLabel(pileModal.zone)}`}>
+          <div className="tt-pile-modal">
+            <h2>{pileModal.seat.display_name} · {zoneLabel(pileModal.zone)}</h2>
+            <div className="tt-card-row tt-pile-modal-grid">
+              {(pileModal.seat.zones?.[pileModal.zone]?.cards ?? []).length === 0 ? (
+                <p className="muted">No cards in this zone.</p>
+              ) : (pileModal.seat.zones?.[pileModal.zone]?.cards ?? []).map((entry) => (
+                <div key={entry.instance_id} className="tt-pile-modal-item">
+                  <TableCardTile
+                    entry={entry}
+                    zone={pileModal.zone}
+                    mine={pileModal.seat.seat === table.your_seat}
+                    live={live}
+                    game={table.game}
+                    selected={liveInspected?.entry?.instance_id === entry.instance_id}
+                    onInspect={() => {
+                      pinInspect({
+                        card: entry.card,
+                        entry,
+                        zone: pileModal.zone,
+                        seat: pileModal.seat.seat,
+                        mine: pileModal.seat.seat === table.your_seat,
+                      });
+                      setPileModal(null);
+                    }}
+                    onHoverStart={handleHoverStart}
+                    onHoverEnd={clearHover}
+                  />
+                  {pileModal.seat.seat === table.your_seat && live && (
+                    <button
+                      type="button"
+                      className="tt-mini-btn"
+                      onClick={() => act({
+                        type: "move",
+                        from_zone: pileModal.zone,
+                        to_zone: "hand",
+                        card_id: entry.instance_id,
+                        position: "bottom",
+                      })}
+                    >
+                      To hand
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        </Modal>
+      )}
+
+      {/* Mulligan Modal */}
+      {mulliganOpen && (
+        <Modal onClose={() => setMulliganOpen(false)} label="Mulligan">
+          <form
+            className="table-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              act({ type: "mulligan", count: mulliganCount });
+              setMulliganOpen(false);
+            }}
+          >
+            <h2>Mulligan</h2>
+            <p className="muted">Shuffle your hand back into your {zoneLabel(main)} and draw a fresh hand.</p>
+            <div className="row">
+              <label htmlFor="mull-count">Draw count</label>
+              <input
+                id="mull-count"
+                type="number"
+                min={0}
+                max={(zones[main]?.count ?? 0) + hand.length}
+                value={mulliganCount}
+                onChange={(e) => setMulliganCount(Number(e.target.value))}
+              />
+            </div>
+            <button className="primary" disabled={!live}>Shuffle &amp; draw {mulliganCount}</button>
+          </form>
+        </Modal>
+      )}
+
+      {/* Activity Drawer Modal */}
+      {logOpen && (
+        <Modal onClose={() => setLogOpen(false)} label="Table activity">
+          <div className="table-log">
+            <h2>Table activity</h2>
+            <p className="muted">Recent changes visible to you since you opened this table.</p>
+            <ol>
+              {log.map(({ version, detail }) => (
+                <li key={version}><span className="num">#{version}</span><span>{detail}</span></li>
+              ))}
+            </ol>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

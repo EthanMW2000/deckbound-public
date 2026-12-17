@@ -9,7 +9,7 @@ struct ActivityView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
-                PageHead(title: "Activity", sub: "Who added, moved and built what.")
+                UtilityHeader(kicker: "RECENT MOVES", title: "Activity", subtitle: "Who added, moved and built what.")
                 ErrorText(error: error)
                 if rows.isEmpty && error == nil { EmptyNote(text: "Nothing yet.") }
                 ForEach(days, id: \.label) { day in
@@ -30,6 +30,7 @@ struct ActivityView: View {
         }
         .page()
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .customBackButton()
         .task { await load() }
         .refreshable { await load() }
     }

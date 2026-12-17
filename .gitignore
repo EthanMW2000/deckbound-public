@@ -14,8 +14,10 @@ ios/Gemfile.lock
 __pycache__/
 
 # Local server data
+.env
 server/dev.db*
 server/dev-images/
+card-images/
 node_modules/
 web/dist/
 server/app/static/

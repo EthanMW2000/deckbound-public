@@ -1,0 +1,477 @@
+import importlib
+import json
+
+import pytest
+from conftest import signup
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+
+def result(response, code=200):
+    assert response.status_code == code, response.text
+    return response.json()
+
+
+def create(client, headers, **fields):
+    return result(client.post("/api/tables", headers=headers, json={"name": "Game night", "game": "riftbound", **fields}),
+                  201)
+
+
+def join(client, headers, table):
+    return client.post("/api/tables/join", headers=headers, json={"invite_code": table["invite_code"]})
+
+
+def deck(client, headers, **fields):
+    return result(client.post("/api/decks", headers=headers,
+                              json={"name": "My brew", "notes": "Private notes", **fields}), 201)
+
+
+def select(client, headers, table, **fields):
+    return client.put(f"/api/tables/{table['id']}/seat", headers=headers, json=fields)
+
+
+def by_seat(table, seat):
+    return next(p for p in table["seats"] if p["seat"] == seat)
+
+
+def recv(socket):
+    frame = socket.receive_json()
+    assert frame["type"] == "state", frame
+    return frame["table"]
+
+
+@pytest.fixture
+def friend(client, alice):
+    invite = result(client.post("/api/admin/invites", headers=alice[0], json={}), 201)
+    session = result(client.post("/api/auth/signup", json={"username": "friend", "display_name": "Friend",
+                     "password": "password1", "signup_code": invite["code"]}), 201)
+    assert session["user"]["workspace"]["kind"] == "personal"
+    return {"Authorization": "Bearer " + session["token"]}, session["user"]
+
+
+@pytest.fixture
+def magic_cards(client):
+    from app.main import db
+
+    with db() as conn:
+        conn.execute("INSERT INTO sets (code, name, game) VALUES ('MTG', 'Magic Test', 'magic')")
+        conn.executemany(
+            "INSERT INTO cards (id, game, name, clean_name, type, set_code, img_url) "
+            "VALUES (?, 'magic', ?, ?, 'Land', 'MTG', 'https://img/card.png')",
+            [("magic-island", "Island", "Island"), ("magic-forest", "Forest", "Forest")],
+        )
+        conn.execute("INSERT INTO prices (card_id, finish, market) VALUES ('magic-island', 'normal', 2.5)")
+
+
+def test_lobby_is_invite_only_and_decks_stay_workspace_scoped(client, alice, bob, friend):
+    host, host_id = alice
+    guest, guest_user = friend
+    guest_id = guest_user["user_id"]
+    table = create(client, host, capacity=3)
+    assert table["invite_code"].isascii() and table["invite_code"].isalnum()
+    path = f"/api/tables/{table['id']}"
+    assert client.get("/api/tables").status_code == 401
+    assert result(client.get("/api/tables", headers=guest)) == []
+    assert client.get(path, headers=guest).status_code == 404
+    assert client.get(path, headers=bob[0]).status_code == 404
+    assert client.post(path + "/start", headers=host).status_code == 409
+    assert client.post("/api/tables/join", headers=guest, json={"invite_code": "wrong"}).status_code == 404
+    for headers, code in (({}, 4401), (guest, 4404)):
+        with pytest.raises(WebSocketDisconnect) as closed, client.websocket_connect(
+            f"/ws/tables/{table['id']}", headers=headers,
+        ) as socket:
+            if not headers:
+                socket.send_json({"type": "auth", "token": "wrong"})
+            socket.receive_json()
+        assert closed.value.code == code
+
+    pasted_code = f"\ufeff {table['invite_code'][:8]}\n{table['invite_code'][8:]}\u200b"
+    guest_view = result(client.post("/api/tables/join", headers=guest, json={"invite_code": pasted_code}))
+    assert guest_view["your_seat"] == 2
+    assert result(join(client, guest, table)) == guest_view
+    assert "invite_code" not in guest_view
+    assert client.post(path + "/start", headers=guest).status_code == 403
+    assert select(client, guest, table, seat=1).status_code == 409
+    assert select(client, guest, table, seat=4).status_code == 422
+    assert result(select(client, guest, table, seat=3))["your_seat"] == 3
+    assert result(join(client, bob[0], table))["your_seat"] == 2
+    fourth, _ = signup(client, "fourth", "Fourth")
+    assert join(client, fourth, table).status_code == 409
+
+    private_deck = deck(client, guest, cards=[{"card_id": "ogn-002", "qty": 1, "zone": "main"}])
+    assert select(client, host, table, deck_id=private_deck["id"]).status_code == 404
+    assert result(select(client, guest, table, deck_id=private_deck["id"]))["seats"][2]["deck_id"] == private_deck["id"]
+    host_view = result(client.get(path, headers=host))
+    assert by_seat(host_view, 3) == {"seat": 3, "display_name": "Friend",
+                                     "deck": {"name": "My brew", "badge": "theory",
+                                              "collection_verified": False, "eligible": True}}
+    raw = json.dumps(host_view)
+    for private in (host_id, guest_id, guest_user["workspace"]["id"], private_deck["id"], "Private notes", "ogn-002"):
+        assert private not in raw
+    assert result(client.get("/api/tables", headers=guest)) == [result(client.get(path, headers=guest))]
+    assert result(select(client, guest, table, deck_id=None))["seats"][2]["deck"] is None
+
+
+def test_modes_revalidate_owned_decks_at_start(client, alice, bob):
+    host = alice[0]
+    line = {"card_id": "ogn-002", "qty": 1, "zone": "main"}
+    copy_id = result(client.post("/api/copies", headers=host, json={"card_id": "ogn-002", "qty": 1}), 201)["id"]
+    owned = deck(client, host, status="built", cards=[line])
+    theory = deck(client, host, cards=[line])
+    t = create(client, host, mode="theory")
+    assert select(client, host, t, deck_id=owned["id"]).status_code == 422
+    assert result(select(client, host, t, deck_id=theory["id"]))["seats"][0]["deck"]["badge"] == "theory"
+
+    t = create(client, host, mode="owned", capacity=4)
+    path = f"/api/tables/{t['id']}"
+    assert select(client, host, t, deck_id=theory["id"]).status_code == 422
+    assert result(select(client, host, t, deck_id=owned["id"]))["seats"][0]["deck"]["collection_verified"]
+    result(join(client, bob[0], t))
+    result(select(client, bob[0], t, deck_id=owned["id"]))
+    assert client.delete(f"/api/copies/{copy_id}", headers=host).status_code == 204
+    live = by_seat(result(client.get(path, headers=host)), 1)["deck"]
+    assert live == {"name": "My brew", "badge": "owned", "collection_verified": False, "eligible": False}
+    assert select(client, host, t, deck_id=owned["id"]).status_code == 422
+    assert client.post(path + "/start", headers=host).status_code == 409
+    result(client.post("/api/copies", headers=host, json={"card_id": "ogn-002", "qty": 1}), 201)
+    assert result(client.post(path + "/start", headers=host))["status"] == "started"
+    assert select(client, host, t, deck_id=None).status_code == 409
+    fourth, _ = signup(client, "fourth", "Fourth")
+    assert join(client, fourth, t).status_code == 409
+
+
+@pytest.mark.parametrize(("game", "deck_format", "expected_life"),
+                         [("riftbound", "standard", 0), ("magic", "commander", 40), ("magic", "constructed", 20)])
+def test_start_sets_up_supported_game_zones(client, alice, friend, magic_cards, game, deck_format, expected_life):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game=game, format=deck_format)
+    result(join(client, guest, t))
+    if game == "riftbound":
+        cards = [{"card_id": "ogn-002", "qty": 3, "zone": "main"},
+                 {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+                 {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"}]
+        extras = {"legend_id": "ogn-001"}
+        library, playable = "deck", "legend"
+    else:
+        cards = [{"card_id": "magic-island", "qty": 60, "zone": "main"},
+                 {"card_id": "magic-forest", "qty": 1, "zone": "side"}]
+        extras = {}
+        library, playable = "library", "sideboard"
+        if deck_format == "commander":
+            cards[0]["qty"] = 99
+            cards.append({"card_id": "magic-forest", "qty": 1, "zone": "commander"})
+            playable = "command_zone"
+    other = deck(client, host, game=game, format="constructed" if deck_format == "commander" else "commander") if (
+        game == "magic") else deck(client, host, game="magic")
+    assert select(client, host, t, deck_id=other["id"]).status_code == 422
+    for headers in (host, guest):
+        d = deck(client, headers, game=game, format=deck_format, cards=cards, **extras)
+        result(select(client, headers, t, deck_id=d["id"]))
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    player = by_seat(started, 1)
+    assert player["life"] == expected_life
+    assert player["zones"][library] == {"count": cards[0]["qty"]}
+    assert player["zones"]["hand"] == {"count": 0, "cards": []}
+    assert len(player["zones"][playable]["cards"]) == 1
+    if game == "riftbound":
+        assert player["zones"]["rune_deck"] == {"count": 2}
+        assert player["zones"]["battlefields"]["count"] == 1
+        with client.websocket_connect(f"/ws/tables/{t['id']}", headers=host) as socket:
+            recv(socket)
+            socket.send_json({"type": "move", "from_zone": "rune_deck", "to_zone": "runes"})
+            runes = by_seat(recv(socket), 1)["zones"]
+            assert runes["rune_deck"] == {"count": 1}
+            assert runes["runes"]["cards"][0]["card"]["id"] == "ogn-003"
+
+
+def test_websocket_privacy_actions_and_restart(client, alice, friend, magic_cards, monkeypatch):
+    from app import main, tabletop
+
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="magic")
+    table_id = t["id"]
+    ws_path = f"/ws/tables/{table_id}"
+    path = f"/api/tables/{table_id}"
+    other_table = create(client, host)
+    result(join(client, guest, other_table))
+
+    def zones(view):
+        return by_seat(view, 1)["zones"]
+
+    def assert_storage(target_id, snapshot, latest):
+        with main.db() as conn:
+            snapshots = [r[0] for r in conn.execute(
+                "SELECT version FROM table_snapshots WHERE table_id = ? ORDER BY version", (target_id,))]
+            events = [r[0] for r in conn.execute(
+                "SELECT version FROM table_events WHERE table_id = ? ORDER BY version", (target_id,))]
+        assert snapshots == [snapshot]
+        assert events == list(range(snapshot + 1, latest + 1))
+        assert len(events) < tabletop.SNAPSHOT_INTERVAL
+
+    assert_storage(table_id, 1, 1)
+
+    with client.websocket_connect(ws_path) as owner:
+        owner.send_json({"type": "auth", "token": host["Authorization"].split()[1]})
+        assert recv(owner) == t
+        owner.send_json({"type": "draw"})
+        assert owner.receive_json()["status"] == 409
+        owner.send_bytes(b"{}")
+        assert owner.receive_json()["status"] == 422
+        result(join(client, guest, t))
+        assert len(recv(owner)["seats"]) == 2
+        for headers, card_id in ((host, "magic-island"), (guest, "magic-forest")):
+            d = deck(client, headers, game="magic", cards=[{"card_id": card_id, "zone": "main", "qty": 5}])
+            result(select(client, headers, t, deck_id=d["id"]))
+            recv(owner)
+
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            assert recv(opponent)["status"] == "lobby"
+            started = result(client.post(path + "/start", headers=host))
+            assert recv(owner) == started
+            assert zones(recv(opponent))["library"] == {"count": 5}
+
+            def act(kind, **fields):
+                owner.send_json({"type": kind, **fields})
+                ours, theirs = recv(owner), recv(opponent)
+                assert ours["version"] == theirs["version"]
+                return ours, theirs
+
+            with main.db() as conn:
+                library = tabletop.load(conn, table_id)["seats"][0]["zones"]["library"]
+                before = [card["instance_id"] for card in library]
+            rotated, private = act("move", from_zone="library", to_zone="library", position="bottom")
+            assert zones(rotated)["library"] == zones(private)["library"] == {"count": 5}
+            with main.db() as conn:
+                after = tabletop.load(conn, table_id)["seats"][0]["zones"]["library"]
+                assert [card["instance_id"] for card in after] == before[1:] + before[:1]
+
+            mine, other = act("draw", count=2)
+            first, second = zones(mine)["hand"]["cards"]
+            card_id = first["instance_id"]
+            assert zones(other)["hand"] == {"count": 2}
+            assert zones(other)["library"] == {"count": 3}
+            assert result(client.get(path, headers=guest)) == other
+            for hidden in (card_id, second["instance_id"], "magic-island", "Private notes", '"price"', '"owned"'):
+                assert hidden not in json.dumps(other)
+            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "battlefield", "card_id": card_id})
+            assert opponent.receive_json()["status"] == 422
+
+            _, revealed = act("reveal", card_id=card_id)
+            assert zones(revealed)["hand"]["cards"][0]["instance_id"] == card_id
+            assert second["instance_id"] not in json.dumps(revealed)
+            _, hidden_again = act("reveal", card_id=card_id, revealed=False)
+            assert zones(hidden_again)["hand"] == {"count": 2}
+            _, shown = act("move", card_id=card_id, from_zone="hand", to_zone="battlefield")
+            assert zones(shown)["battlefield"]["cards"][0]["card"]["img_url"].startswith("/api/card-images/")
+            _, tapped = act("tap", zone="battlefield", card_id=card_id, tapped=True)
+            assert zones(tapped)["battlefield"]["cards"][0]["tapped"]
+            act("tap", zone="battlefield", card_id=card_id, tapped=False)
+            _, counted = act("counter", zone="battlefield", card_id=card_id, name="+1/+1", value=2)
+            assert zones(counted)["battlefield"]["cards"][0]["counters"] == {"+1/+1": 2}
+            _, counted = act("counter", name="poison", value=1)
+            assert by_seat(counted, 1)["counters"] == {"poison": 1}
+            for life in range(2 * tabletop.SNAPSHOT_INTERVAL + 16):
+                current, _ = act("life", value=life)
+                version = current["version"]
+                snapshot = max(1, version // tabletop.SNAPSHOT_INTERVAL * tabletop.SNAPSHOT_INTERVAL)
+                assert_storage(table_id, snapshot, version)
+            act("shuffle", zone="library")
+            last_owner, last_opponent = act("mulligan", count=2)
+            assert zones(last_opponent)["hand"] == {"count": 2}
+            assert zones(last_owner)["hand"]["count"] == 2
+            assert by_seat(last_owner, 1)["life"] == 2 * tabletop.SNAPSHOT_INTERVAL + 15
+
+    assert last_owner["version"] - 2 >= snapshot
+    assert_storage(table_id, snapshot, last_owner["version"])
+    assert_storage(other_table["id"], 1, 2)
+
+    def no_reshuffle(_):
+        pytest.fail("Replay must use the persisted server order")
+
+    monkeypatch.setattr(tabletop.RNG, "shuffle", no_reshuffle)
+    fresh_app = importlib.reload(main).app
+    with TestClient(fresh_app) as restarted:
+        assert result(restarted.get(path, headers=guest)) == last_opponent
+        with restarted.websocket_connect(ws_path, headers=host) as owner:
+            assert recv(owner) == last_owner
+            owner.send_json({"type": "refresh"})
+            assert recv(owner) == last_owner
+            assert restarted.post("/api/auth/logout", headers=host).status_code == 204
+            owner.send_json({"type": "life", "value": 99})
+            with pytest.raises(WebSocketDisconnect) as closed:
+                owner.receive_json()
+            assert closed.value.code == 4401
+        assert result(restarted.get(path, headers=guest)) == last_opponent
+
+
+def test_riftbound_shared_battlefields_playmat_turns_and_chain(client, alice, friend):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="riftbound", format="standard")
+    result(join(client, guest, t))
+
+    assert client.put(f"/api/tables/{t['id']}/playmat", headers=guest,
+                      json={"playmat": "ahri", "scope": "table"}).status_code == 403
+    assert result(client.put(f"/api/tables/{t['id']}/playmat", headers=host,
+                             json={"playmat": "god-willow", "scope": "table"}))["playmat"] == "god-willow"
+    guest_mat = result(client.put(f"/api/tables/{t['id']}/playmat", headers=guest,
+                                  json={"playmat": "navori", "scope": "seat"}))
+    assert by_seat(guest_mat, 2)["playmat"] == "navori"
+
+    cards = [
+        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, guest):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    assert len(started["battlefields"]) == 2
+    assert started["turn"]["active_seat"] == 1
+    assert started["stack"] == []
+    legend_card = by_seat(started, 1)["zones"]["legend"]["cards"][0]["card"]
+    assert "text" in legend_card and "type" in legend_card
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as owner:
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            recv(owner)
+            recv(opponent)
+
+            def act(sock, kind, **fields):
+                sock.send_json({"type": kind, **fields})
+                return recv(owner), recv(opponent)
+
+            ours, _ = act(owner, "draw", count=1)
+            unit_id = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+            act(owner, "move", from_zone="hand", to_zone="board", card_id=unit_id)
+            act(owner, "tap", zone="board", card_id=unit_id, tapped=True)
+            act(owner, "counter", zone="board", card_id=unit_id, name="might", value=2)
+
+            ours, theirs = act(owner, "move", from_zone="board", to_zone="bf:bf-1", card_id=unit_id)
+            bf1 = ours["battlefields"][0]
+            assert len(bf1["cards"]) == 1
+            assert bf1["cards"][0]["tapped"] is True
+            assert bf1["cards"][0]["counters"] == {"might": 2}
+            assert bf1["cards"][0]["controller_seat"] == 1
+            assert len(theirs["battlefields"][0]["cards"]) == 1
+
+            opponent.send_json({"type": "tap", "zone": "bf:bf-1", "card_id": unit_id, "tapped": False})
+            assert opponent.receive_json()["status"] == 403
+
+            ours, _ = act(owner, "claim_battlefield", battlefield_id="bf-1", controller_seat=1, contested=True)
+            assert ours["battlefields"][0]["controller_seat"] == 1
+            assert ours["battlefields"][0]["contested"] is True
+
+            ours, _ = act(owner, "rune_pool", energy=3, domain="Calm", value=1)
+            assert by_seat(ours, 1)["rune_pool"] == {"energy": 3, "power": {"Calm": 1}}
+            ours, _ = act(owner, "set_showdown", active=True)
+            assert ours["turn"]["showdown"] is True
+            ours, _ = act(owner, "set_phase", phase="channel")
+            assert ours["turn"]["phase"] == "channel"
+            ours, _ = act(owner, "pass_turn")
+            assert ours["turn"]["active_seat"] == 2
+            assert ours["turn"]["number"] == 2
+            assert ours["turn"]["showdown"] is False
+
+            ours, _ = act(owner, "draw", count=1)
+            spell_id = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+            ours, theirs = act(owner, "push_stack", from_zone="hand", card_id=spell_id)
+            assert len(ours["stack"]) == 1
+            assert ours["turn"]["priority_seat"] == 2
+            stack_id = ours["stack"][0]["id"]
+            ours, _ = act(opponent, "counter_stack", stack_id=stack_id, countered=True)
+            assert ours["stack"][0]["countered"] is True
+            ours, _ = act(owner, "resolve_stack", stack_id=stack_id)
+            assert ours["stack"] == []
+            assert by_seat(ours, 1)["zones"]["trash"]["count"] == 1
+
+
+def test_magic_battlefield_rows_and_stack(client, alice, friend, magic_cards):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="magic", format="constructed")
+    result(join(client, guest, t))
+    cards = [{"card_id": "magic-island", "qty": 4, "zone": "main"}]
+    for headers in (host, guest):
+        d = deck(client, headers, game="magic", format="constructed", cards=cards)
+        result(select(client, headers, t, deck_id=d["id"]))
+    result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as owner:
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            recv(owner)
+            recv(opponent)
+
+            def act(sock, kind, **fields):
+                sock.send_json({"type": kind, **fields})
+                return recv(owner), recv(opponent)
+
+            ours, _ = act(owner, "draw", count=1)
+            land_id = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+            ours, _ = act(owner, "move", from_zone="hand", to_zone="battlefield", card_id=land_id)
+            assert by_seat(ours, 1)["zones"]["battlefield"]["cards"][0]["row"] == "back"
+            act(owner, "tap", zone="battlefield", card_id=land_id, tapped=True)
+            ours, _ = act(owner, "move", from_zone="battlefield", to_zone="battlefield", card_id=land_id, row="front")
+            bf_card = by_seat(ours, 1)["zones"]["battlefield"]["cards"][0]
+            assert bf_card["row"] == "front" and bf_card["tapped"] is True
+
+            ours, _ = act(owner, "push_stack", label="Activated ability")
+            assert len(ours["stack"]) == 1
+            ours, _ = act(opponent, "pass_priority")
+            assert 2 in ours["stack"][0]["passed_seats"]
+            ours, _ = act(owner, "resolve_stack")
+            assert ours["stack"] == []
+
+
+def test_undo_redo_and_hidden_info_guardrails(client, alice, friend):
+    host, guest = alice[0], friend[0]
+    t = create(client, host, game="riftbound", format="standard")
+    result(join(client, guest, t))
+    cards = [
+        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, guest):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as owner:
+        with client.websocket_connect(ws_path, headers=guest) as opponent:
+            recv(owner)
+            recv(opponent)
+
+            def act(sock, kind, **fields):
+                sock.send_json({"type": kind, **fields})
+                return recv(owner), recv(opponent)
+
+            # Drawing locks undo so you cannot peek and take back a draw
+            ours, _ = act(owner, "draw", count=1)
+            assert ours["can_undo"] is False
+            unit_id = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+
+            # Public actions (move -> tap -> move to battlefield) can be undone & redone
+            ours, _ = act(owner, "move", from_zone="hand", to_zone="board", card_id=unit_id)
+            assert ours["can_undo"] is True
+            ours, _ = act(owner, "tap", zone="board", card_id=unit_id, tapped=True)
+            ours, _ = act(owner, "move", from_zone="board", to_zone="bf:bf-1", card_id=unit_id)
+            assert len(ours["battlefields"][0]["cards"]) == 1
+
+            ours, theirs = act(owner, "undo")
+            assert len(ours["battlefields"][0]["cards"]) == 0
+            assert len(by_seat(ours, 1)["zones"]["board"]["cards"]) == 1
+            assert ours["can_redo"] is True
+            assert "undid" in theirs["last_undo"]
+
+            ours, _ = act(owner, "redo")
+            assert len(ours["battlefields"][0]["cards"]) == 1
+
+            # Opponent responds (e.g. plays/reveals a hidden unit or claims battlefield) -> locks owner's undo!
+            ours, theirs = act(opponent, "claim_battlefield", battlefield_id="bf-1", controller_seat=2, contested=True)
+            assert ours["can_undo"] is False
+            assert theirs["can_undo"] is True
+            owner.send_json({"type": "undo"})
+            assert owner.receive_json()["status"] == 409
