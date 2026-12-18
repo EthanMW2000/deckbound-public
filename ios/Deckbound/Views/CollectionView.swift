@@ -177,7 +177,7 @@ struct CollectionView: View {
                     FilterMenu(
                         label: "Sort",
                         selection: $sort,
-                        options: [("catalog", "Catalog order"), ("price_desc", "Price: high to low"), ("price_asc", "Price: low to high")]
+                        options: [("catalog", "Catalog order"), ("newest", "Newest added"), ("price_desc", "Price: high to low"), ("price_asc", "Price: low to high")]
                     )
                     .accessibilityIdentifier("collection-sort-filter")
                 }

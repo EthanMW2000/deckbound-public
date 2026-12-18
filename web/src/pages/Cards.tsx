@@ -9,18 +9,21 @@ export function useCardSearch(initial: { q?: string; type?: string; domain?: str
   const [f, setF] = useState({ q: "", type: "", domain: "", set: "", owned: false, ...initial });
   const [cards, setCards] = useState<Card[]>([]);
   const [more, setMore] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const load = async (offset = 0) => {
     const r = await api<Card[]>("/cards", { query: { ...f, game, limit: 60, offset } });
     setCards((c) => (offset ? [...c, ...r] : r));
     setMore(r.length === 60);
+    setLoaded(true);
   };
   useEffect(() => {
+    setLoaded(false);
     const t = setTimeout(() => load(0), 200);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [f.q, f.type, f.domain, f.set, f.owned, game]);
   const replace = (card: Card) => setCards((cs) => cs.map((c) => (c.id === card.id ? card : c)));
-  return { f, setF, cards: cards.filter((card) => card.game === game), more, loadMore: () => load(cards.length), reload: () => load(0), replace };
+  return { f, setF, cards: cards.filter((card) => card.game === game), more, loaded, loadMore: () => load(cards.length), reload: () => load(0), replace };
 }
 
 export function SearchBar({ f, setF, children, game = "riftbound" }: {
@@ -161,14 +164,18 @@ export default function Cards() {
     }}>
       <SearchBar f={s.f} setF={s.setF} game={game} />
       {quick.err && <div className="error" role="alert">{quick.err}</div>}
-      <div className="grid">
-        {s.cards.map((c) => <CardTile key={c.id} card={c} onOpen={() => setOpen(c)}
-          actions={<QuickAdjust card={c} owned={quick.owned(c)} onAdjust={(d) => quick.adjust(c, d)} />}>
-          <div className="name">{c.name}</div>
-          <div className="sub"><span>{c.set_name}</span><span className="price">{money(c.price)}</span></div>
-          <div className="sub"><Domains domains={c.domains} /><span className="type">{c.type}</span></div>
-        </CardTile>)}
-      </div>
+      {s.loaded && s.cards.length === 0 ? (
+        <div className="empty">No cards found. Try a different search or filter.</div>
+      ) : (
+        <div className="grid">
+          {s.cards.map((c) => <CardTile key={c.id} card={c} onOpen={() => setOpen(c)}
+            actions={<QuickAdjust card={c} owned={quick.owned(c)} onAdjust={(d) => quick.adjust(c, d)} />}>
+            <div className="name">{c.name}</div>
+            <div className="sub"><span>{c.set_name}</span><span className="price">{money(c.price)}</span></div>
+            <div className="sub"><Domains domains={c.domains} /><span className="type">{c.type}</span></div>
+          </CardTile>)}
+        </div>
+      )}
       {s.more && <div className="more"><button onClick={s.loadMore}>Show more</button></div>}
     </PageTabs>
     {open && <AddCard card={open} onClose={() => setOpen(null)} onAdded={s.reload} />}

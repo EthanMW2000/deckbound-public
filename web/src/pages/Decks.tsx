@@ -6,6 +6,7 @@ import type { AutoStyle, Card, Deck, DeckFormat, DeckStatus, Game } from "../typ
 import { FORMAT_LABEL, FORMATS, GAME_LABEL } from "../tabletop";
 import { CardBack, Domains, Icon, Modal, PageTabs, PillGroup, Select, useDecks } from "../ui";
 import { DiscoverDecks } from "./DiscoverDecks";
+import { SealedOpener } from "./SealedOpener";
 import { TabletopLobby } from "./TableLobby";
 
 const STYLES: { id: AutoStyle; label: string; hint: string }[] = [
@@ -77,7 +78,7 @@ export default function Decks() {
   const isHousehold = me.workspace.kind === "household";
   const enabledGames: Game[] = me.capabilities.games?.length ? me.capabilities.games : ["riftbound", "magic"];
   const [game, setGame] = useState<Game>(enabledGames[0]);
-  const [section, setSection] = useState<"mine" | "discover">("mine");
+  const [section, setSection] = useState<"mine" | "discover" | "sealed">("mine");
   const [format, setFormat] = useState<DeckFormat>(FORMATS[enabledGames[0]][0]);
   const decks = useDecks(game);
   const nav = useNavigate();
@@ -108,11 +109,14 @@ export default function Decks() {
           options={[
             { id: "mine", label: isHousehold ? "Workspace decks" : "My decks" },
             { id: "discover", label: "Discover & Precons" },
+            { id: "sealed", label: "Sealed Opener" },
           ]}
         />
       </div>
       {section === "discover" ? (
         <DiscoverDecks game={game} />
+      ) : section === "sealed" ? (
+        <SealedOpener game={game} />
       ) : <>
       <form className="new-deck" onSubmit={create}>
         <input placeholder="New deck name" aria-label="New deck name" value={name} onChange={(e) => setName(e.target.value)} />

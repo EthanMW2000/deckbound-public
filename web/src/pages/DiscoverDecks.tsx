@@ -54,7 +54,7 @@ interface CommunityDeck {
   updated_at: string;
 }
 
-type DiscoverSource = "precons" | "community";
+type DiscoverSource = "precons" | "meta" | "community";
 
 export function DiscoverDecks({ game }: { game: Game }) {
   const nav = useNavigate();
@@ -77,6 +77,7 @@ export function DiscoverDecks({ game }: { game: Game }) {
     setDeckType("");
     setSelectedId(null);
     setDetail(null);
+    if (game !== "riftbound" && source === "meta") setSource("precons");
   }, [game]);
 
   useEffect(() => {
@@ -93,6 +94,14 @@ export function DiscoverDecks({ game }: { game: Game }) {
           setPrecons(res.items);
           setTotal(res.total);
           setTypes(res.types);
+        } else if (source === "meta") {
+          const res = await api<{ items: PreconItem[]; total: number }>("/discover/meta", {
+            query: { q: q.trim() || undefined, limit: 48 },
+          });
+          if (!active) return;
+          setPrecons(res.items);
+          setTotal(res.total);
+          setTypes([]);
         } else {
           const res = await api<CommunityDeck[]>("/discover/community", {
             query: { game, q: q.trim() || undefined, limit: 48 },
@@ -188,14 +197,28 @@ export function DiscoverDecks({ game }: { game: Game }) {
           label="Discover source"
           value={source}
           onChange={setSource}
-          options={[
-            { id: "precons", label: "Official Precons" },
-            { id: "community", label: "Friends & Server Decks" },
-          ]}
+          options={
+            game === "riftbound"
+              ? [
+                  { id: "precons", label: "Official Precons" },
+                  { id: "meta", label: "Meta & Tournament" },
+                  { id: "community", label: "Friends & Server Decks" },
+                ]
+              : [
+                  { id: "precons", label: "Official Precons" },
+                  { id: "community", label: "Friends & Server Decks" },
+                ]
+          }
         />
         <input
           type="search"
-          placeholder={source === "precons" ? "Search precons (Commander, Starter, set code…)" : "Search decks by name, legend, or player…"}
+          placeholder={
+            source === "precons"
+              ? "Search precons (Commander, Starter, set code…)"
+              : source === "meta"
+                ? "Search Regional Top-8 legends or domains…"
+                : "Search decks by name, legend, or player…"
+          }
           value={q}
           onChange={(e) => setQ(e.target.value)}
         />
@@ -211,17 +234,21 @@ export function DiscoverDecks({ game }: { game: Game }) {
       </div>
 
       {err && <div className="error">{err}</div>}
-      {loading && <div className="muted">Loading {source === "precons" ? "precons" : "decks"}…</div>}
+      {loading && <div className="muted">Loading {source === "precons" ? "precons" : source === "meta" ? "tournament meta decks" : "decks"}…</div>}
 
-      {source === "precons" && !loading && (
+      {(source === "precons" || source === "meta") && !loading && (
         <>
           {total > precons.length && (
             <div className="muted" style={{ marginBottom: 10 }}>
-              Showing {precons.length} of {total} official precons — narrow with search or type filter.
+              Showing {precons.length} of {total} {source === "meta" ? "tournament meta archetypes" : "official precons"} — narrow with search or filter.
             </div>
           )}
           {precons.length === 0 && (
-            <div className="empty">No matching precons found. Try clearing your search filter.</div>
+            <div className="empty">
+              {source === "meta"
+                ? "No tournament meta decks found. Try clearing your search filter."
+                : "No matching precons found. Try clearing your search filter."}
+            </div>
           )}
           <div className="deck-grid">
             {precons.map((p) => (

@@ -6,7 +6,12 @@ import { useApp } from "../App";
 import { GAME_LABEL } from "../tabletop";
 import { Avatar, CardDialog, CardImg, CardTile, DeckSelect, Domains, Field, Icon, money, OwnerChip, PageTabs, PillGroup, Select, Stepper, useDecks } from "../ui";
 
-const COLLECTION_SORT = { catalog: "Catalog order", price_desc: "Price: high to low", price_asc: "Price: low to high" };
+const COLLECTION_SORT = {
+  catalog: "Catalog order",
+  newest: "Newest added",
+  price_desc: "Price: high to low",
+  price_asc: "Price: low to high",
+};
 
 function copyPrice({ card, finish }: Copy) {
   if (finish === "normal") return card.price;

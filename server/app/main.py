@@ -1368,7 +1368,7 @@ def _add_copies(conn: sqlite3.Connection, workspace_id: str, card_id: str, finis
 
 @app.get("/api/copies", response_model=list[CopyOut])
 def list_copies(owner_id: str = "", deck_id: str = "", unassigned: bool = False, q: str = "", owner: str = "",
-                game: Game = "riftbound", sort: Literal["catalog", "price_asc", "price_desc"] = "catalog",
+                game: Game = "riftbound", sort: Literal["catalog", "newest", "price_asc", "price_desc"] = "catalog",
                 c: Caller = Depends(caller)) -> list[CopyOut]:
     """owner_id=none (or owner=none) lists copies nobody owns; unassigned=true lists copies in no deck."""
     where, args = ["k.workspace_id = ?", "c.game = ?"], [c.workspace_id, game]
@@ -1386,7 +1386,9 @@ def list_copies(owner_id: str = "", deck_id: str = "", unassigned: bool = False,
         where.append("c.search_name LIKE ?")
         args.append(f"%{word}%")
     order = "c.set_code, c.num, u.display_name"
-    if sort != "catalog":
+    if sort == "newest":
+        order = f"k.updated_at DESC, k.created_at DESC, {order}, k.id"
+    elif sort != "catalog":
         direction = "ASC" if sort == "price_asc" else "DESC"
         order = ("(SELECT p.market FROM prices p WHERE p.card_id = k.card_id AND p.finish = k.finish) "
                  f"{direction} NULLS LAST, {order}, k.id")
@@ -2581,12 +2583,140 @@ def _load_table_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str) 
         image_origin.reset(token)
 
 
+class SealedOpenIn(BaseModel):
+    game: Game = "riftbound"
+    set_code: str = Field(default="", max_length=24)
+    packs: int = Field(default=6, ge=1, le=12)
+
+
+@app.get("/api/sealed/sets")
+def sealed_sets(game: Game = "riftbound", c: Caller = Depends(caller)) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT set_code, MAX(set_name) AS set_name, COUNT(*) AS card_count "
+            "FROM cards WHERE game = ? AND COALESCE(supertype, '') != 'Token' "
+            "AND set_code != '' GROUP BY set_code HAVING COUNT(*) >= 10 ORDER BY card_count DESC, set_code",
+            (game,),
+        ).fetchall()
+    return [{"code": r["set_code"], "name": r["set_name"] or r["set_code"], "count": r["card_count"]} for r in rows]
+
+
+@app.post("/api/sealed/open")
+def open_sealed_packs(body: SealedOpenIn, c: Caller = Depends(caller)) -> dict:
+    rng = secrets.SystemRandom()
+    with db() as conn:
+        where = "game = ? AND COALESCE(supertype, '') != 'Token'"
+        params: list[Any] = [body.game]
+        set_code = body.set_code.strip()
+        if set_code:
+            where += " AND lower(set_code) = lower(?)"
+            params.append(set_code)
+        rows = conn.execute(
+            f"SELECT id, rarity, type, variant, set_code, set_name FROM cards WHERE {where}",
+            params,
+        ).fetchall()
+        if not rows:
+            raise HTTPException(404, "No cards found for that game/set to generate sealed packs.")
+
+        base = [r for r in rows if not r["variant"]] or rows
+        set_name = base[0]["set_name"] or base[0]["set_code"]
+
+        def _pick(pool: list[sqlite3.Row], n: int, fallback: list[sqlite3.Row], *, unique: bool = True) -> list[sqlite3.Row]:
+            src = pool or fallback
+            if not src:
+                return []
+            if unique and len(src) >= n:
+                return rng.sample(src, n)
+            return [rng.choice(src) for _ in range(n)]
+
+        packs_out: list[dict] = []
+        pool_counts: dict[str, int] = {}
+        card_cache: dict[str, dict] = {}
+
+        def _card_out(cid: str) -> dict:
+            if cid not in card_cache:
+                card_cache[cid] = get_card(conn, c.workspace_id, cid)
+            return card_cache[cid]
+
+        if body.game == "riftbound":
+            non_special = [r for r in base if r["type"] not in ("Rune", "Battlefield")]
+            commons = [r for r in non_special if (r["rarity"] or "").lower() == "common"]
+            uncommons = [r for r in non_special if (r["rarity"] or "").lower() == "uncommon"]
+            rares = [r for r in non_special if (r["rarity"] or "").lower() == "rare"]
+            epics = [r for r in non_special if (r["rarity"] or "").lower() in ("epic", "showcase", "overnumbered")]
+            alts = [r for r in rows if r["variant"]] or rares or non_special
+            runes_bf = [r for r in base if r["type"] in ("Rune", "Battlefield")]
+
+            for i in range(body.packs):
+                chosen: list[sqlite3.Row] = []
+                chosen.extend(_pick(commons, 7, non_special or base))
+                chosen.extend(_pick(uncommons, 3, non_special or base))
+                for _ in range(2):
+                    if epics and rng.random() < 0.2:
+                        chosen.extend(_pick(epics, 1, rares or non_special or base, unique=False))
+                    else:
+                        chosen.extend(_pick(rares, 1, non_special or base, unique=False))
+                chosen.extend(_pick(alts, 1, non_special or base, unique=False))
+                chosen.extend(_pick(runes_bf, 1, base, unique=False))
+                pack_cards = [_card_out(r["id"]) for r in chosen]
+                for card in pack_cards:
+                    pool_counts[card["id"]] = pool_counts.get(card["id"], 0) + 1
+                packs_out.append({"pack_number": i + 1, "cards": pack_cards})
+        else:
+            non_basic = [r for r in base if "basic land" not in (r["type"] or "").lower()]
+            basics = [r for r in base if "basic land" in (r["type"] or "").lower()]
+            commons = [r for r in non_basic if (r["rarity"] or "").lower() == "common"]
+            uncommons = [r for r in non_basic if (r["rarity"] or "").lower() == "uncommon"]
+            rares = [r for r in non_basic if (r["rarity"] or "").lower() == "rare"]
+            mythics = [r for r in non_basic if (r["rarity"] or "").lower() == "mythic"]
+
+            for i in range(body.packs):
+                chosen = []
+                chosen.extend(_pick(commons, 10, non_basic or base))
+                chosen.extend(_pick(uncommons, 3, non_basic or base))
+                if mythics and rng.random() < 0.125:
+                    chosen.extend(_pick(mythics, 1, rares or non_basic or base, unique=False))
+                else:
+                    chosen.extend(_pick(rares, 1, non_basic or base, unique=False))
+                chosen.extend(_pick(basics, 1, base, unique=False))
+                pack_cards = [_card_out(r["id"]) for r in chosen]
+                for card in pack_cards:
+                    pool_counts[card["id"]] = pool_counts.get(card["id"], 0) + 1
+                packs_out.append({"pack_number": i + 1, "cards": pack_cards})
+
+        pool = [
+            {"card": card_cache[cid], "qty": qty}
+            for cid, qty in sorted(
+                pool_counts.items(),
+                key=lambda kv: (
+                    {"mythic": 0, "epic": 0, "showcase": 0, "rare": 1, "uncommon": 2, "common": 3}.get(
+                        (card_cache[kv[0]].get("rarity") or "").lower(), 4
+                    ),
+                    card_cache[kv[0]].get("name", ""),
+                ),
+            )
+        ]
+        return {
+            "game": body.game,
+            "set_code": set_code or "all",
+            "set_name": set_name if set_code else f"All {body.game.title()} Sets",
+            "packs": packs_out,
+            "pool": pool,
+        }
+
+
 # --- discover & official precons -----------------------------------------------------------------
 
 
 class PreconImportIn(BaseModel):
     name: str | None = Field(default=None, max_length=120)
     status: Literal["idea", "built"] = "idea"
+
+
+def _card_img(card_id: str | None, source: str | None) -> str | None:
+    if not card_id or not source:
+        return source or None
+    return f"{image_origin.get()}/api/card-images/{card_id}?v={card_images.source_key(source)[:16]}"
 
 
 @app.get("/api/discover/precons")
@@ -2613,11 +2743,6 @@ async def discover_precons(
                 for t in terms
             )
         ]
-    def _card_img(card_id: str | None, source: str | None) -> str | None:
-        if not card_id or not source:
-            return source or None
-        return f"{image_origin.get()}/api/card-images/{card_id}?v={card_images.source_key(source)[:16]}"
-
     total = len(items)
     page = items[max(0, offset):max(0, offset) + min(max(limit, 1), 100)]
     return {
@@ -2630,12 +2755,43 @@ async def discover_precons(
     }
 
 
+@app.get("/api/discover/meta")
+async def discover_meta_decks(
+    q: str = "",
+    limit: int = 40,
+    offset: int = 0,
+    c: Caller = Depends(caller),
+) -> dict:
+    with db() as conn:
+        items = await precons.fetch_riftbound_meta_index(conn)
+    if q.strip():
+        terms = q.strip().lower().split()
+        items = [
+            i for i in items
+            if all(
+                t in f"{i.get('name', '')} {i.get('legend_name', '')} {' '.join(i.get('domains') or [])} {i.get('description', '')}".lower()
+                for t in terms
+            )
+        ]
+    total = len(items)
+    page = items[max(0, offset):max(0, offset) + min(max(limit, 1), 100)]
+    return {
+        "items": [
+            {**i, "img_url": _card_img(i.get("legend_id"), i.get("img_url"))} if i.get("img_url") else i
+            for i in page
+        ],
+        "total": total,
+    }
+
+
 async def _resolve_precon(conn: sqlite3.Connection, precon_id: str) -> dict:
     if precon_id.startswith("mtg:"):
         raw = await precons.fetch_magic_deck(conn, precon_id[4:])
         return precons.resolve_magic_precon(conn, raw)
     if precon_id.startswith("rb:"):
         return precons.resolve_riftbound_precon(conn, precon_id)
+    if precon_id.startswith("meta:"):
+        return await precons.resolve_riftbound_meta_deck(conn, precon_id[5:])
     raise HTTPException(404, "Unknown precon identifier.")
 
 

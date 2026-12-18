@@ -120,6 +120,20 @@ export function TabletopLobby() {
     }
   };
 
+  const spectate = async () => {
+    const value = inviteCode(code);
+    if (!value) return;
+    setJoining(true);
+    setJoinError("");
+    try {
+      const table = await api<TableState>("/tables/spectate", { method: "POST", body: { invite_code: value } });
+      nav(`/table/${table.id}`);
+    } catch (err) {
+      setJoinError((err as Error).message);
+      setJoining(false);
+    }
+  };
+
   return <section className="table-lobby" aria-labelledby="table-lobby-title">
     <div className="table-lobby-head">
       <div><span className="table-eyebrow">Play together</span><h2 id="table-lobby-title">Tabletop lobby</h2>
@@ -131,6 +145,7 @@ export function TabletopLobby() {
         <input placeholder="Paste an invite code or link" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={code} onChange={(e) => setCode(e.target.value)} />
       </Field>
       <button disabled={joining || !code.trim()}>{joining ? "Joining…" : "Join table"}</button>
+      <button type="button" disabled={joining || !code.trim()} onClick={spectate}>Spectate</button>
     </form>
     {joinError && <div className="error" role="alert">{joinError}</div>}
     <h3>My tables</h3>

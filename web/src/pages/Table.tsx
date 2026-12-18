@@ -54,8 +54,12 @@ function TableRoom({ id }: { id: string }) {
       </div>
       <div className="row">
         <span className={`chip ${live ? "good" : "gold"}`} role="status">{status}</span>
+        {table?.is_spectator && <span className="chip gold">Spectating</span>}
         {table && <span className="chip">{table.seats.length}/{table.capacity} seats</span>}
-        {table && table.host_seat === table.your_seat && (
+        {table && (table.spectators?.length ?? 0) > 0 && (
+          <span className="chip">{table.spectators!.length} watching</span>
+        )}
+        {table && !table.is_spectator && table.host_seat === table.your_seat && (
           <button type="button" className="danger" onClick={() => { setCloseError(""); setConfirmClose(true); }}>
             Close table
           </button>

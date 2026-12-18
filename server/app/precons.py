@@ -106,64 +106,169 @@ RIFTBOUND_PRECONS: list[dict[str, Any]] = [
         "code": "OGN",
         "type": "Champion Deck",
         "release_date": "2025-10-31",
-        "source": "Riftbound Starter Shell (Catalog)",
+        "source": "Riot Games / UVS (Official Precon)",
         "legend_name": "Lee Sin",
         "legend_card": "Blind Monk",
         "champion_card": "Lee Sin, Centered",
         "domains": ["Body", "Calm"],
         "description": "Body/Calm combat-trick starter focused on buffing units and winning Showdowns.",
+        "runes": [("Body Rune", 6), ("Calm Rune", 6)],
+        "battlefields": ["Grove of the God-Willow", "Monastery of Hirana", "Targon's Peak"],
+        "main": [
+            ("Pit Rookie", 3),
+            ("Stalwart Poro", 3),
+            ("First Mate", 3),
+            ("Pakaa Cub", 2),
+            ("Wielder of Water", 3),
+            ("Wildclaw Shaman", 3),
+            ("Wizened Elder", 3),
+            ("Bilgewater Bully", 2),
+            ("Udyr, Wildman", 1),
+            ("Stormclaw Ursine", 2),
+            ("Mountain Drake", 2),
+            ("Charm", 2),
+            ("Challenge", 3),
+            ("Discipline", 3),
+            ("Stand United", 2),
+            ("Mask of Foresight", 1),
+            ("Mistfall", 1),
+        ],
     },
     {
         "id": "rb:proving-grounds-lux",
         "game": "riftbound",
         "format": "standard",
         "name": "Lux — Proving Grounds Starter",
-        "code": "OGN",
+        "code": "OGS",
         "type": "Starter Deck",
         "release_date": "2025-10-31",
-        "source": "Riftbound Starter Shell (Catalog)",
+        "source": "Riot Games / UVS (Official Precon)",
         "legend_name": "Lux",
+        "legend_card": "Lady of Luminosity",
+        "champion_card": "Lux, Illuminated",
         "domains": ["Mind", "Order"],
         "description": "Spell-focused Mind/Order starter rewarding high-cost spells and board control.",
+        "runes": [("Mind Rune", 6), ("Order Rune", 6)],
+        "battlefields": ["Startipped Peak"],
+        "main": [
+            ("Stupefy", 3),
+            ("Daring Poro", 3),
+            ("Ravenbloom Student", 3),
+            ("Back to Back", 3),
+            ("Eager Apprentice", 2),
+            ("Lecturing Yordle", 3),
+            ("Lux, Crownguard", 2),
+            ("Vanguard Sergeant", 3),
+            ("Falling Comet", 3),
+            ("Blast of Power", 3),
+            ("Lux, Illuminated", 1),
+            ("Singularity", 3),
+            ("Vanguard Attendant", 3),
+            ("Mega-Mech", 2),
+            ("Final Spark", 2),
+        ],
     },
     {
         "id": "rb:proving-grounds-garen",
         "game": "riftbound",
         "format": "standard",
         "name": "Garen — Proving Grounds Starter",
-        "code": "OGN",
+        "code": "OGS",
         "type": "Starter Deck",
         "release_date": "2025-10-31",
-        "source": "Riftbound Starter Shell (Catalog)",
+        "source": "Riot Games / UVS (Official Precon)",
         "legend_name": "Garen",
+        "legend_card": "Might of Demacia",
+        "champion_card": "Garen, Commander",
         "domains": ["Body", "Order"],
         "description": "Straightforward Body/Order battlefield-holding starter ideal for learning Riftbound.",
+        "runes": [("Body Rune", 6), ("Order Rune", 6)],
+        "battlefields": ["Trifarian War Camp"],
+        "main": [
+            ("Confront", 3),
+            ("Daring Poro", 3),
+            ("Back to Back", 3),
+            ("Crackshot Corsair", 3),
+            ("Faithful Manufactor", 3),
+            ("First Mate", 3),
+            ("Noxian Drummer", 3),
+            ("Vanguard Sergeant", 3),
+            ("Decisive Strike", 2),
+            ("Dune Drake", 2),
+            ("Petty Officer", 2),
+            ("Garen, Commander", 1),
+            ("Garen, Rugged", 2),
+            ("Recruit the Vanguard", 3),
+            ("Vanguard Attendant", 3),
+        ],
     },
     {
         "id": "rb:proving-grounds-annie",
         "game": "riftbound",
         "format": "standard",
         "name": "Annie — Proving Grounds Starter",
-        "code": "OGN",
+        "code": "OGS",
         "type": "Starter Deck",
         "release_date": "2025-10-31",
-        "source": "Riftbound Starter Shell (Catalog)",
+        "source": "Riot Games / UVS (Official Precon)",
         "legend_name": "Annie",
+        "legend_card": "Dark Child",
+        "champion_card": "Annie, Fiery",
         "domains": ["Fury", "Chaos"],
         "description": "Direct-damage Fury/Chaos starter with reactive spells and aggressive units.",
+        "runes": [("Fury Rune", 6), ("Chaos Rune", 6)],
+        "battlefields": ["Void Gate"],
+        "main": [
+            ("Gust", 3),
+            ("Flash", 2),
+            ("Incinerate", 3),
+            ("Morbid Return", 3),
+            ("Mystic Poro", 3),
+            ("Pouty Poro", 2),
+            ("Traveling Merchant", 3),
+            ("Sneaky Deckhand", 3),
+            ("Annie, Stubborn", 2),
+            ("Disintegrate", 3),
+            ("Annie, Fiery", 1),
+            ("Maddened Marauder", 3),
+            ("Firestorm", 3),
+            ("Sai Scout", 3),
+            ("Tibbers", 2),
+        ],
     },
     {
         "id": "rb:proving-grounds-master-yi",
         "game": "riftbound",
         "format": "standard",
         "name": "Master Yi — Proving Grounds Starter",
-        "code": "OGN",
+        "code": "OGS",
         "type": "Starter Deck",
         "release_date": "2025-10-31",
-        "source": "Riftbound Starter Shell (Catalog)",
+        "source": "Riot Games / UVS (Official Precon)",
         "legend_name": "Master Yi",
+        "legend_card": "Wuju Bladesman",
+        "champion_card": "Master Yi, Honed",
         "domains": ["Body", "Calm"],
         "description": "Duelist Body/Calm starter built around solo-unit Showdown bonuses.",
+        "runes": [("Calm Rune", 6), ("Body Rune", 6)],
+        "battlefields": ["Fortified Position"],
+        "main": [
+            ("En Garde", 3),
+            ("Cannon Barrage", 3),
+            ("Confront", 2),
+            ("Meditation", 3),
+            ("Mobilize", 3),
+            ("Stalwart Poro", 3),
+            ("Wielder of Water", 3),
+            ("Highlander", 2),
+            ("Master Yi, Meditative", 2),
+            ("Playful Phantom", 3),
+            ("Gentlemen's Duel", 3),
+            ("Zephyr Sage", 3),
+            ("Master Yi, Honed", 1),
+            ("Stormclaw Ursine", 3),
+            ("Mountain Drake", 2),
+        ],
     },
 ]
 
@@ -499,6 +604,199 @@ def resolve_riftbound_precon(conn: sqlite3.Connection, precon_id: str) -> dict[s
         "description": spec["description"],
         "legend_id": legend["id"] if legend else None,
         "champion_id": champion["id"] if champion else None,
+        "lines": lines,
+        "unmatched": unmatched,
+    }
+
+
+def _find_legend_by_meta_name(conn: sqlite3.Connection, legend_name: str) -> sqlite3.Row | None:
+    """Resolve a BoundRift legend name like 'Kennen, Heart of the Tempest' to a local Legend row."""
+    parts = [p.strip() for p in legend_name.split(",") if p.strip()]
+    candidates = [legend_name.strip()]
+    if len(parts) > 1:
+        candidates.append(parts[1])  # subtitle, e.g. 'Heart of the Tempest'
+    if parts:
+        candidates.append(parts[0])  # champion name, e.g. 'Kennen'
+    for cand in candidates:
+        row = conn.execute(
+            "SELECT id, clean_name, domains, img_url FROM cards "
+            "WHERE game = 'riftbound' AND type = 'Legend' AND lower(clean_name) = lower(?) "
+            "ORDER BY CASE WHEN variant = '' THEN 0 ELSE 1 END, id LIMIT 1",
+            (cand,),
+        ).fetchone()
+        if row:
+            return row
+    for cand in candidates:
+        row = conn.execute(
+            "SELECT id, clean_name, domains, img_url FROM cards "
+            "WHERE game = 'riftbound' AND type = 'Legend' AND lower(clean_name) LIKE ? "
+            "ORDER BY CASE WHEN variant = '' THEN 0 ELSE 1 END, id LIMIT 1",
+            (f"%{cand.lower()}%",),
+        ).fetchone()
+        if row:
+            return row
+    return None
+
+
+async def fetch_riftbound_meta_index(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Return Regional Top-8 Riftbound meta archetypes from BoundRift, cached 24h in SQLite."""
+    from . import meta
+
+    cached = _cache_get(conn, "rb_meta_index", INDEX_TTL)
+    raw = cached
+    if raw is None:
+        raw = await meta.fetch_meta_legends()
+        if raw:
+            _cache_set(conn, "rb_meta_index", raw)
+        else:
+            raw = _cache_get_stale(conn, "rb_meta_index") or []
+
+    out: list[dict[str, Any]] = []
+    for entry in raw:
+        lname = str(entry.get("legendName") or "").strip()
+        if not lname:
+            continue
+        legend_row = _find_legend_by_meta_name(conn, lname)
+        domains = json.loads(legend_row["domains"] or "[]") if legend_row else []
+        slug = meta.slug(lname)
+        lists = int(entry.get("lists") or 0)
+        share = round(float(entry.get("sharePct") or 0), 1)
+        win_rate = round(float(entry.get("winRatePct") or 0), 1) if entry.get("winRatePct") is not None else None
+        desc = f"{lists} Regional Top-8 list{'s' if lists != 1 else ''} · {share}% meta share"
+        if win_rate is not None and (entry.get("games") or 0) > 0:
+            desc += f" · {win_rate}% WR"
+        out.append({
+            "id": f"meta:{slug}",
+            "game": "riftbound",
+            "format": "standard",
+            "name": f"{lname} — Regional Top-8 Meta",
+            "legend_name": lname,
+            "code": "META",
+            "type": "Tournament Meta",
+            "release_date": "",
+            "source": "BoundRift Regional Top-8 Consensus",
+            "domains": domains,
+            "description": desc,
+            "meta_share_pct": share,
+            "win_rate_pct": win_rate,
+            "list_count": lists,
+            "img_url": legend_row["img_url"] if legend_row else None,
+            "legend_id": legend_row["id"] if legend_row else None,
+        })
+    return out
+
+
+async def resolve_riftbound_meta_deck(conn: sqlite3.Connection, slug: str) -> dict[str, Any]:
+    """Fetch (cached 24h) and resolve a BoundRift Regional Top-8 consensus decklist into local card IDs."""
+    from . import meta
+
+    index = await fetch_riftbound_meta_index(conn)
+    item = next((i for i in index if i["id"] == f"meta:{slug}"), None)
+    if not item:
+        raise HTTPException(404, "Meta deck not found.")
+    lname = item["legend_name"]
+    cache_key = f"rb_meta_deck:{slug}"
+    raw = _cache_get(conn, cache_key, INDEX_TTL)
+    if raw is None:
+        raw = await meta.fetch_meta_consensus(lname)
+        if raw:
+            _cache_set(conn, cache_key, raw)
+        else:
+            raw = _cache_get_stale(conn, cache_key)
+    if not raw:
+        raise HTTPException(502, "Could not load tournament consensus decklist from BoundRift.")
+
+    consensus = raw.get("consensus") or {}
+    legend_row = _find_legend_by_meta_name(conn, lname)
+    lines: list[dict[str, Any]] = []
+    unmatched: list[str] = []
+
+    def _lookup_card(cid: str) -> sqlite3.Row | None:
+        r = conn.execute("SELECT id, clean_name, type FROM cards WHERE id = ? AND game = 'riftbound'", (cid,)).fetchone()
+        if r:
+            return r
+        # BoundRift IDs sometimes match prefix before set total (e.g. ogn-173-298 vs ogn-173)
+        parts = cid.split("-")
+        if len(parts) >= 2:
+            prefix = f"{parts[0]}-{parts[1]}"
+            return conn.execute(
+                "SELECT id, clean_name, type FROM cards WHERE game = 'riftbound' AND (id = ? OR id LIKE ?) "
+                "ORDER BY CASE WHEN variant = '' THEN 0 ELSE 1 END, id LIMIT 1",
+                (prefix, f"{prefix}-%"),
+            ).fetchone()
+        return None
+
+    # Main deck (target 40 cards, plus split out Battlefields into battlefield zone)
+    main_budget = 40
+    bf_count = 0
+    seen_ids: set[str] = set()
+    for entry in consensus.get("main") or []:
+        cid = str(entry.get("cardId") or "")
+        row = _lookup_card(cid)
+        if not row:
+            unmatched.append(cid)
+            continue
+        if row["id"] in seen_ids:
+            continue
+        seen_ids.add(row["id"])
+        avg = float(entry.get("avgCopies") or 1)
+        qty = max(1, min(3, int(round(avg))))
+        if row["type"] == "Battlefield":
+            if bf_count < 3:
+                lines.append({"card_id": row["id"], "qty": 1, "zone": "battlefield"})
+                bf_count += 1
+        elif row["type"] == "Legend":
+            continue
+        else:
+            take = min(qty, main_budget)
+            if take > 0:
+                lines.append({"card_id": row["id"], "qty": take, "zone": "main"})
+                main_budget -= take
+        if main_budget <= 0 and bf_count >= 3:
+            break
+
+    # Runes (target 12)
+    rune_budget = 12
+    for entry in consensus.get("runes") or []:
+        if rune_budget <= 0:
+            break
+        cid = str(entry.get("cardId") or "")
+        row = _lookup_card(cid)
+        if not row:
+            continue
+        qty = max(1, min(12, int(round(float(entry.get("avgCopies") or 6)))))
+        take = min(qty, rune_budget)
+        if take > 0:
+            lines.append({"card_id": row["id"], "qty": take, "zone": "rune"})
+            rune_budget -= take
+
+    # Sideboard (up to 8 cards)
+    side_budget = 8
+    for entry in consensus.get("sideboard") or []:
+        if side_budget <= 0:
+            break
+        cid = str(entry.get("cardId") or "")
+        row = _lookup_card(cid)
+        if not row:
+            continue
+        qty = max(1, min(3, int(round(float(entry.get("avgCopies") or 1)))))
+        take = min(qty, side_budget)
+        if take > 0:
+            lines.append({"card_id": row["id"], "qty": take, "zone": "side"})
+            side_budget -= take
+
+    return {
+        "id": item["id"],
+        "game": "riftbound",
+        "format": "standard",
+        "name": item["name"],
+        "code": "META",
+        "type": "Tournament Meta",
+        "release_date": "",
+        "source": item["source"],
+        "description": item["description"],
+        "legend_id": legend_row["id"] if legend_row else None,
+        "champion_id": None,
         "lines": lines,
         "unmatched": unmatched,
     }
