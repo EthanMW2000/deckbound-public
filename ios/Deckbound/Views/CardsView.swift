@@ -8,6 +8,10 @@ struct CardSearch: View {
     /// Bump to reload the current results (e.g. after adding copies, so owned counts update).
     var refresh = 0
     var game = CardGame.riftbound
+    /// When false (inside the deck builder's "Add cards" sheet), hides collection +/- controls so
+    /// tapping + adds to the deck instead of mutating the user's collection.
+    var allowCollectionAdjust = true
+    var onQuickAdd: ((Card) -> Void)? = nil
     var onPick: (Card) -> Void
     @State private var search = ""
     @State private var type = ""
@@ -96,8 +100,39 @@ struct CardSearch: View {
                             .frame(maxWidth: .infinity)
                             .allowsHitTesting(false)
                             .overlay(alignment: .bottom) {
-                                QuickAdjust(card: c, owned: owned) { adjust(c, by: $0) }
+                                if allowCollectionAdjust {
+                                    QuickAdjust(card: c, owned: owned) { adjust(c, by: $0) }
+                                        .padding(5)
+                                } else {
+                                    HStack(spacing: 4) {
+                                        if owned > 0 {
+                                            Text("own \(owned)")
+                                                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                                                .foregroundStyle(Theme.text)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 3)
+                                                .background(Theme.bgDark.opacity(0.85), in: Capsule())
+                                                .overlay(Capsule().strokeBorder(Theme.line2))
+                                        }
+                                        Spacer(minLength: 0)
+                                        if let onQuickAdd {
+                                            Button {
+                                                searching = false
+                                                onQuickAdd(c)
+                                            } label: {
+                                                Image(systemName: "plus")
+                                                    .font(.system(size: 12, weight: .bold))
+                                                    .foregroundStyle(Theme.accentInk)
+                                                    .frame(width: 28, height: 28)
+                                                    .background(Theme.copper, in: Circle())
+                                                    .shadow(color: .black.opacity(0.45), radius: 3, y: 1)
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityLabel("Add \(c.name) to deck")
+                                        }
+                                    }
                                     .padding(5)
+                                }
                             }
                     }
                 }

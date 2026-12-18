@@ -3,6 +3,7 @@ import UIKit
 
 @main
 struct DeckboundApp: App {
+    @UIApplicationDelegateAdaptor(OrientationDelegate.self) private var orientationDelegate
     @State private var state = AppState()
 
     init() {
@@ -43,6 +44,8 @@ struct DeckboundApp: App {
                             .tabItem { Label("Cards", image: DeckIcon.cards.assetName) }
                         NavigationStack { DecksView() }
                             .tabItem { Label("Decks", image: DeckIcon.decks.assetName) }
+                        NavigationStack { TrackerHubView() }
+                            .tabItem { Label("Tracker", image: DeckIcon.battlefields.assetName) }
                         NavigationStack { ProfileView() }
                             .tabItem { Label(state.isHousehold ? "Household" : "Account", image: DeckIcon.household.assetName) }
                     }

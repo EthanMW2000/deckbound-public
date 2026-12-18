@@ -45,6 +45,7 @@ def test_disable_tabletop(client, alice, monkeypatch):
     assert client.get("/api/tables", headers=headers).status_code == 404
     assert client.post("/api/tables", headers=headers, json={"name": "Blocked", "game": "riftbound"}).status_code == 404
     assert client.get(f"/api/tables/{table['id']}", headers=headers).status_code == 404
+    assert client.get("/api/matches", headers=headers).status_code == 404
 
     with pytest.raises(WebSocketDisconnect) as exc:
         with client.websocket_connect(f"/ws/tables/{table['id']}", headers=headers) as ws:

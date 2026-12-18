@@ -309,7 +309,7 @@ def test_coach_prompt(client, alice, monkeypatch):
     from app import ai
     seen = {}
 
-    async def fake(user_id, deck, suggestions, holders, history, message, search_collection, search_catalog):
+    async def fake(user_id, deck, suggestions, holders, history, message, search_collection, search_catalog, lookup_trade_market=None):
         seen.update(deck=deck, suggestions=suggestions, holders=holders)
         return ai.CoachResult("Play more **Fury Unit 1**.")
     monkeypatch.setattr(ai, "coach", fake)

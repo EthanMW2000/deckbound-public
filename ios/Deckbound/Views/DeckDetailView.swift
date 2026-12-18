@@ -58,7 +58,23 @@ struct DeckDetailView: View {
                 .toolbar { ToolbarItem(placement: .primaryAction) { Button { adding = true } label: { DeckLabel(title: "Add cards", icon: .add, iconSize: 15, spacing: 4) } } }
                 .sheet(isPresented: $adding) {
                     NavigationStack {
-                        ScrollView { CardSearch { view = $0 }.padding() }
+                        ScrollView {
+                            CardSearch(
+                                game: CardGame(rawValue: deck.game) ?? .riftbound,
+                                allowCollectionAdjust: false,
+                                onQuickAdd: { c in
+                                    Task {
+                                        if c.type == "Legend" {
+                                            self.deck?.legend = c
+                                            await save()
+                                        } else {
+                                            await bump(c, Zone.defaultFor(c), 1)
+                                        }
+                                    }
+                                },
+                                onPick: { view = $0 }
+                            ).padding()
+                        }
                             .scrollDismissesKeyboard(.interactively)
                             .page()
                             .navigationTitle("Add cards").navigationBarTitleDisplayMode(.inline)
@@ -201,6 +217,7 @@ struct DeckDetailView: View {
                         .font(.caption).foregroundStyle(Theme.muted)
                 }
             }
+            ErrorText(error: error)
             if deck.game == CardGame.riftbound.rawValue {
                 HStack(alignment: .top, spacing: 12) {
                     slot("Legend", deck.legend) { self.deck?.legend = nil }
@@ -294,7 +311,7 @@ struct DeckDetailView: View {
     @ViewBuilder private func zoneList(_ deck: Deck, _ zone: Zone) -> some View {
         let lines = deck.cards.filter { $0.zone == zone }
         let n = lines.reduce(0) { $0 + $1.qty } + (zone == .main && deck.champion != nil ? 1 : 0)
-        if !lines.isEmpty || zone == .main {
+        if !lines.isEmpty || zone == .main || zone == .side {
             VStack(alignment: .leading, spacing: 6) {
                 SectionLabel(text: zone.title, count: n, trailing: "Owned / needed")
                 if lines.isEmpty {
@@ -321,6 +338,10 @@ struct DeckDetailView: View {
                             Button("side") { Task { await toSide(l.card) } }
                                 .font(.caption).foregroundStyle(Theme.muted).buttonStyle(.plain)
                                 .accessibilityLabel("Move one \(l.card.name) to the sideboard")
+                        } else if zone == .side {
+                            Button("main") { Task { await toMain(l.card) } }
+                                .font(.caption).foregroundStyle(Theme.accent).buttonStyle(.plain)
+                                .accessibilityLabel("Move one \(l.card.name) to the main deck")
                         }
                     }
                 }
@@ -456,6 +477,16 @@ struct DeckDetailView: View {
         if d.cards[i].qty <= 0 { d.cards.remove(at: i) }
         if let j = d.cards.firstIndex(where: { $0.card.id == card.id && $0.zone == .side }) { d.cards[j].qty += 1 }
         else { d.cards.append(DeckLine(card: card, zone: .side, qty: 1, have: card.owned, sleeved: 0)) }
+        deck = d
+        await save()
+    }
+
+    private func toMain(_ card: Card) async {
+        guard var d = deck, let i = d.cards.firstIndex(where: { $0.card.id == card.id && $0.zone == .side }) else { return }
+        d.cards[i].qty -= 1
+        if d.cards[i].qty <= 0 { d.cards.remove(at: i) }
+        if let j = d.cards.firstIndex(where: { $0.card.id == card.id && $0.zone == .main }) { d.cards[j].qty += 1 }
+        else { d.cards.append(DeckLine(card: card, zone: .main, qty: 1, have: card.owned, sleeved: 0)) }
         deck = d
         await save()
     }

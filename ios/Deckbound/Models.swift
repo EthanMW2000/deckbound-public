@@ -359,3 +359,46 @@ struct Suggestions: Codable {
     let staples: [Pick]
     let tournamentDecks: Int?
 }
+
+struct MatchPlayer: Codable, Identifiable, Hashable {
+    var seat: Int
+    var name: String
+    var userId: String? = nil
+    var deckId: String? = nil
+    var deckName: String? = nil
+    var legendCardId: String? = nil
+    var legendName: String? = nil
+    var legendImgUrl: String? = nil
+    var domains: [String] = []
+    var score: Int = 0
+    var secondaryScore: Int = 0
+    var isWinner: Bool = false
+
+    var id: Int { seat }
+    var legendImageURL: URL? { legendImgUrl.flatMap(URL.init(string:)) }
+}
+
+struct CreateMatchRequest: Encodable {
+    let game: String
+    let format: String
+    let targetScore: Int
+    let durationSeconds: Int
+    let firstPlayerSeat: Int?
+    let winnerSeat: Int?
+    let notes: String
+    let players: [MatchPlayer]
+}
+
+struct TabletopMatch: Codable, Identifiable, Hashable {
+    let id: String
+    let game: String
+    let format: String
+    let targetScore: Int
+    let durationSeconds: Int
+    let firstPlayerSeat: Int?
+    let winnerSeat: Int?
+    let winnerName: String
+    let notes: String
+    let players: [MatchPlayer]
+    let playedAt: String
+}

@@ -167,6 +167,14 @@ function DeckEditorRoom({ id }: { id?: string }) {
     save({ lines });
   };
 
+  const toMain = (card: Card) => {
+    if (!deck) return;
+    const lines = [...deck.cards];
+    bump(lines, card, "side", -1);
+    bump(lines, card, "main", 1);
+    save({ lines });
+  };
+
   const add = (card: Card, zone = card.game === "magic" ? "main" : zoneFor(card), delta = 1) => {
     if (!deck) return;
     if (card.game === "riftbound" && card.type === "Legend") return save({ legend: card });
@@ -206,6 +214,7 @@ function DeckEditorRoom({ id }: { id?: string }) {
             <Stepper label={`${l.card.name} copies`} hideLabel min={0} value={l.qty}
               onChange={(v) => { if (!saving && !Number.isNaN(v) && v !== l.qty) add(l.card, zone, v - l.qty); }} />
             {zone === "main" && <button className="link" disabled={saving} title="Move to sideboard" onClick={() => toSide(l.card)}>side</button>}
+            {zone === "side" && <button className="link" disabled={saving} title="Move to main deck" onClick={() => toMain(l.card)}>main</button>}
           </span>
         </Line>)}
       </div>
