@@ -1,0 +1,30 @@
+services:
+  deckbound:
+    build: .
+    container_name: deckbound
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DECKBOUND_DB: /data/deckbound.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - deckbound-data:/data
+    # Behind an HTTPS reverse proxy (Caddy, Nginx, Traefik), uncomment the command
+    # below and restrict --forwarded-allow-ips to your proxy's IP/subnet so card
+    # image URLs and OIDC redirects use https:// (required by the iOS app):
+    # command:
+    #   - uvicorn
+    #   - app.main:app
+    #   - --host
+    #   - "0.0.0.0"
+    #   - --port
+    #   - "8000"
+    #   - --proxy-headers
+    #   - --forwarded-allow-ips
+    #   - "127.0.0.1"
+    #   - --no-access-log
+
+volumes:
+  deckbound-data:

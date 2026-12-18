@@ -33,6 +33,22 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+  DeckboundTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [DeckboundTests]
+    dependencies:
+      - target: Deckbound
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+  DeckboundUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [DeckboundUITests]
+    dependencies:
+      - target: Deckbound
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
 schemes:
   Deckbound:
     build:
@@ -40,5 +56,7 @@ schemes:
         Deckbound: all
     run:
       config: Debug
+    test:
+      targets: [DeckboundTests, DeckboundUITests]
     archive:
       config: Release

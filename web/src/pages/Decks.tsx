@@ -1,8 +1,12 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../api";
-import type { AutoStyle, Card, Deck } from "../types";
-import { CardBack, CardImg, Field, Icon, Modal, useDecks } from "../ui";
+import { useApp } from "../App";
+import type { AutoStyle, Card, Deck, DeckFormat, DeckStatus, Game } from "../types";
+import { FORMAT_LABEL, FORMATS, GAME_LABEL } from "../tabletop";
+import { CardBack, Domains, Icon, Modal, PageTabs, PillGroup, Select, useDecks } from "../ui";
+import { DiscoverDecks } from "./DiscoverDecks";
+import { TabletopLobby } from "./TableLobby";
 
 const STYLES: { id: AutoStyle; label: string; hint: string }[] = [
   { id: "balanced", label: "Balanced", hint: "A bit of everything" },
@@ -51,22 +55,17 @@ function BuildForMe({ onClose }: { onClose: () => void }) {
       setBusy(false);
     }
   };
-  return <Modal onClose={onClose}>
+  return <Modal onClose={onClose} label="Build for me">
     <div className="autobuild">
-      <div><h2>Build for me</h2><div className="muted">Fills a 40-card Idea deck from cards you have, then the best cards you'd need. Cards in your built decks stay put.</div></div>
-      <Field label="Legend">
-        <select value={legend} onChange={(e) => setLegend(e.target.value)}>
-          {owned.length > 0 && <optgroup label="You own">{owned.map((c) => <option key={c.id} value={c.id}>{c.clean_name}</option>)}</optgroup>}
-          <optgroup label="All Legends">{legends.filter((c) => !owned.includes(c)).map((c) => <option key={c.id} value={c.id}>{c.clean_name}</option>)}</optgroup>
-        </select>
-      </Field>
-      <Field label="Play style">
-        <div className="styles" role="radiogroup">
-          {STYLES.map((s) => <button key={s.id} type="button" role="radio" aria-checked={style === s.id} className={style === s.id ? "on" : ""} onClick={() => setStyle(s.id)}>
-            <b>{s.label}</b><small>{s.hint}</small>
-          </button>)}
-        </div>
-      </Field>
+      <div><h2>Build for me</h2><div className="muted">Fills a 40-card Theory deck from cards you have, then the best cards you'd need. Cards sleeved in Owned decks stay put.</div></div>
+      <Select label="Legend" value={legend} onChange={setLegend} options={[
+        ...owned.map((c) => ({ id: c.id, label: c.clean_name, group: owned.length ? "You own" : undefined })),
+        ...legends.filter((c) => !owned.includes(c)).map((c) => ({ id: c.id, label: c.clean_name, group: owned.length ? "All Legends" : undefined })),
+      ]} />
+      <div className="field"><span>Play style</span>
+        <PillGroup label="Play style" className="styles" value={style} onChange={setStyle}
+          options={STYLES.map((s) => ({ id: s.id, textValue: s.label, label: <><b>{s.label}</b><small>{s.hint}</small></> }))} />
+      </div>
       {err && <div className="error">{err}</div>}
       <button className="primary" disabled={!legend || busy} onClick={build}><Icon name="spark" />{busy ? "Building…" : "Build deck"}</button>
     </div>
@@ -74,39 +73,77 @@ function BuildForMe({ onClose }: { onClose: () => void }) {
 }
 
 export default function Decks() {
-  const decks = useDecks();
+  const { me } = useApp();
+  const isHousehold = me.workspace.kind === "household";
+  const enabledGames: Game[] = me.capabilities.games?.length ? me.capabilities.games : ["riftbound", "magic"];
+  const [game, setGame] = useState<Game>(enabledGames[0]);
+  const [section, setSection] = useState<"mine" | "discover">("mine");
+  const [format, setFormat] = useState<DeckFormat>(FORMATS[enabledGames[0]][0]);
+  const decks = useDecks(game);
   const nav = useNavigate();
   const [name, setName] = useState("");
+  const [status, setStatus] = useState<DeckStatus>("idea");
   const [auto, setAuto] = useState(false);
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
-    const d = await api<Deck>("/decks", { method: "POST", body: { name } });
+    const d = await api<Deck>("/decks", { method: "POST", body: { name, status, game, format } });
     nav(`/decks/${d.id}`);
   };
+  const games = enabledGames.map((id) => ({ id, label: GAME_LABEL[id] }));
   return <>
     <div className="page-head">
-      <div><h1>Decks</h1><div className="sub">{decks.length} {decks.length === 1 ? "deck" : "decks"} built from the shared collection.</div></div>
-      <form className="actions new-deck" onSubmit={create}>
+      <div><span className="eyebrow">{isHousehold ? me.workspace.name : "My workspace"} / Deck box</span>
+        <h1>{isHousehold ? "Decks" : "My decks"}</h1><div className="sub">
+        {decks.length} {decks.length === 1 ? "deck" : "decks"} in {isHousehold ? "the shared workspace" : "your workspace"}.
+      </div></div>
+      {game === "riftbound" && <div className="actions"><button type="button" onClick={() => setAuto(true)}><Icon name="spark" />Build for me</button></div>}
+    </div>
+    <PageTabs label="Deck game" tabs={games} value={game} onChange={(next) => { setGame(next); setFormat(FORMATS[next][0]); }}>
+      <div className="decks-view-bar">
+        <PillGroup
+          label="Deck view"
+          value={section}
+          onChange={setSection}
+          options={[
+            { id: "mine", label: isHousehold ? "Workspace decks" : "My decks" },
+            { id: "discover", label: "Discover & Precons" },
+          ]}
+        />
+      </div>
+      {section === "discover" ? (
+        <DiscoverDecks game={game} />
+      ) : <>
+      <form className="new-deck" onSubmit={create}>
         <input placeholder="New deck name" aria-label="New deck name" value={name} onChange={(e) => setName(e.target.value)} />
-        <button className="primary"><Icon name="plus" />Create</button>
-        <button type="button" onClick={() => setAuto(true)}><Icon name="spark" />Build for me</button>
+        {game === "magic" && <Select label="New deck format" hideLabel value={format} onChange={(v) => setFormat(v as DeckFormat)}
+          options={FORMATS[game].map((id) => ({ id, label: FORMAT_LABEL[id] }))} />}
+        <Select label="New deck type" hideLabel value={status} onChange={(v) => setStatus(v as DeckStatus)}
+          options={[{ id: "idea", label: "Theory" }, { id: "built", label: "Owned" }]} />
+        <button className="primary" disabled={!name.trim()}><Icon name="plus" />New deck</button>
+        <small className="muted">Theory decks can use any catalog card; Owned decks only use available collection copies.</small>
       </form>
-    </div>
-    {decks.length === 0 && <div className="empty">No decks yet. Name one above to start building.</div>}
-    <div className="grid">
-      {decks.map((d) => <Link key={d.id} to={`/decks/${d.id}`} className="tile deck-tile">
-        <div className="art">
-          {d.legend ? <CardImg card={d.legend} /> : <CardBack />}
-          <div className="shade" />
-          <div className="corner">{d.status === "idea" && <span className="chip">Idea</span>}{d.legal ? <span className="chip good">Legal</span> : <span className="chip bad">Not legal yet</span>}</div>
-          <div className="over">
-            <div className="name">{d.name}</div>
-            <div className="sub">{d.owner_name} · {d.count} cards{d.missing > 0 && <> · missing {d.missing}</>}</div>
+      {decks.length === 0 && <div className="empty">No decks yet. Name one above to start building.</div>}
+      <div className="deck-grid">
+        {decks.map((d) => <Link key={d.id} to={`/decks/${d.id}`} className="deck-card">
+          <div className="banner">
+            {d.legend ? <img src={d.legend.img_url} alt="" loading="lazy" className={d.legend.orientation === "landscape" ? "landscape" : ""} /> : <CardBack />}
+            <b>{d.name}</b>
           </div>
-        </div>
-      </Link>)}
-    </div>
+          <div className="deck-card-body">
+            <p>{d.owner_name ?? "Unassigned"} · {d.game === "magic" ? `${FORMAT_LABEL[d.format]} · ` : ""}{d.count} cards{d.missing > 0 && <> · {d.missing} missing</>}</p>
+            <div className="row">
+              {d.legend && <Domains domains={d.legend.domains} />}
+              {d.status === "idea" ? <span className="tag blue">Theory</span> : d.collection_verified
+                ? <span className="tag good"><Icon name="check" />Owned</span> : <span className="tag bad">Owned · unverified</span>}
+              {d.legal === false && <span className="tag bad">Not legal yet</span>}
+            </div>
+          </div>
+        </Link>)}
+      </div>
+      </>}
+    </PageTabs>
+    {me.capabilities.tabletop !== false && <TabletopLobby />}
     {auto && <BuildForMe onClose={() => setAuto(false)} />}
   </>;
 }

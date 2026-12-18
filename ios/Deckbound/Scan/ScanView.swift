@@ -4,7 +4,6 @@ import Vision
 
 /// Full-screen camera that adds every card it reads straight to the collection, one copy per appearance.
 struct ScanView: View {
-    @Environment(AppState.self) private var state
     @Environment(\.dismiss) private var dismiss
     @State private var model = ScanModel()
 
@@ -25,12 +24,7 @@ struct ScanView: View {
                     Text("\(model.count) added").font(.headline).foregroundStyle(.white)
                         .padding(.horizontal, 10).padding(.vertical, 6).background(.black.opacity(0.5), in: Capsule())
                 }
-                Picker("Add to", selection: $model.mode) {
-                    Text("Me").tag(ScanModel.Mode.me)
-                    Text("Binder (no one)").tag(ScanModel.Mode.binder)
-                }
-                .pickerStyle(.segmented)
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 8))
+                Text("Adding to the binder").font(.caption).foregroundStyle(.white)
                 Spacer()
                 Text("Hold a card so its name or the collector number at the bottom is in view.")
                     .font(.caption).foregroundStyle(.white.opacity(0.8)).multilineTextAlignment(.center)
@@ -52,18 +46,15 @@ struct ScanView: View {
             }
             .padding()
         }
-        .onAppear { model.me = state.user?.userId; model.start() }
+        .onAppear { model.start() }
         .onDisappear { model.stop() }
     }
 }
 
 @MainActor @Observable
 final class ScanModel {
-    enum Mode { case me, binder }
     struct Added: Identifiable { let id = UUID(); let copyId: String; let name: String }
 
-    var mode = Mode.me
-    var me: String?
     var added: [Added] = []
     var count = 0
     var error: String?
@@ -122,9 +113,7 @@ final class ScanModel {
         // Lookups still in flight when the scanner closes must not save anything.
         guard !stopped else { return }
         let finish = card.finishes.contains("normal") ? "normal" : card.finishes.first ?? "normal"
-        let body = mode == .binder
-            ? CopyIn(cardId: card.id, finish: finish, ownerId: nil, deckId: nil, qty: 1, unassigned: true)
-            : CopyIn(cardId: card.id, finish: finish, ownerId: me, deckId: nil, qty: 1)
+        let body = CopyIn(cardId: card.id, finish: finish, deckId: nil, qty: 1)
         do {
             let copy: Copy = try await API.shared.post("copies", body)
             added.append(Added(copyId: copy.id, name: card.name))

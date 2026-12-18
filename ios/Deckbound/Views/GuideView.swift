@@ -11,7 +11,7 @@ struct GuideView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
-                PageHead(title: "How to play", sub: "Riftbound in a few minutes.")
+                UtilityHeader(kicker: "RULES & KEYWORDS", title: "How to play", subtitle: "Riftbound in a few minutes.")
                 ErrorText(error: error)
                 if let g = guide { content(g) } else if error == nil { ProgressView().frame(maxWidth: .infinity) }
             }.padding()
@@ -19,6 +19,7 @@ struct GuideView: View {
         .scrollDismissesKeyboard(.interactively)
         .page()
         .navigationTitle("Guide").navigationBarTitleDisplayMode(.inline)
+        .customBackButton()
         .toolbar { ToolbarItemGroup(placement: .keyboard) { Spacer(); Button("Done") { searching = false } } }
         .task { await load() }
         .sheet(item: $open) { c in
