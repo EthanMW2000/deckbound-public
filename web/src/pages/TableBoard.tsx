@@ -269,6 +269,7 @@ export function TableBoard({
   const [pileModal, setPileModal] = useState<{ seat: TableSeat; zone: string } | null>(null);
   const [mulliganOpen, setMulliganOpen] = useState(false);
   const [mulliganCount, setMulliganCount] = useState(table.game === "magic" ? 7 : 4);
+  const [mulliganPick, setMulliganPick] = useState<string[]>([]);
   const [abilityText, setAbilityText] = useState("");
   const [counterName, setCounterName] = useState("+1/+1");
   const [counterVal, setCounterVal] = useState(1);
@@ -388,7 +389,11 @@ export function TableBoard({
           send({ type: "undo" });
         }
       } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "d" || e.key === "D") && live) {
-        if ((own?.zones?.[main]?.count ?? 0) > 0) {
+        const guided = table.rules_mode === "guided";
+        const mullPend = table.game === "riftbound" && table.seats.some((s) => !(s.mulligan_done ?? true));
+        const remDraw = Math.max(0, (turn?.expected_draws ?? 1) - (turn?.drawn ?? 0));
+        const allowed = !guided || (!mullPend && turn?.active_seat === table.your_seat && remDraw > 0);
+        if (allowed && (own?.zones?.[main]?.count ?? 0) > 0) {
           e.preventDefault();
           send({ type: "draw", count: 1 });
         }
@@ -396,7 +401,7 @@ export function TableBoard({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [live, own, main, send, clearHover, table.can_undo, table.can_redo]);
+  }, [live, own, main, send, clearHover, table.can_undo, table.can_redo, table.rules_mode, table.game, table.seats, table.your_seat, turn]);
 
   const act = (action: TableAction) => {
     if (live) send(action);
@@ -449,6 +454,18 @@ export function TableBoard({
   const isMyTurn = turn?.active_seat === table.your_seat;
   const prioritySeat = table.seats.find((s) => s.seat === turn?.priority_seat);
   const isMyPriority = turn?.priority_seat === table.your_seat;
+  const isGuided = table.rules_mode === "guided";
+  const myMulliganDone = table.game !== "riftbound" || (own?.mulligan_done ?? true);
+  const mulliganPending = table.game === "riftbound" && table.seats.some((s) => !(s.mulligan_done ?? true));
+  const waitingOnOthersMulligan = mulliganPending && myMulliganDone;
+  const turnStarted = Boolean(turn?.started);
+  const expectedChannels = turn?.expected_channels ?? 2;
+  const expectedDraws = turn?.expected_draws ?? 1;
+  const remainingChannels = Math.max(0, expectedChannels - (turn?.channeled ?? 0));
+  const remainingDraws = Math.max(0, expectedDraws - (turn?.drawn ?? 0));
+  const canNormalDraw = !isGuided || (!mulliganPending && isMyTurn && remainingDraws > 0);
+  const canNormalChannel = !isGuided || (!mulliganPending && isMyTurn && remainingChannels > 0);
+  const canStartTurn = isMyTurn && (!isGuided || (!mulliganPending && !turnStarted));
 
   const destinationOptions = useMemo(() => {
     const base = Object.keys(zones).map((z) => ({ id: z, label: zoneLabel(z) }));
@@ -730,19 +747,27 @@ export function TableBoard({
                 <button
                   type="button"
                   className="tt-phase-btn tt-start-turn-btn"
-                  disabled={!live}
-                  title={table.game === "riftbound"
-                    ? "Awaken (ready all), score held battlefields, channel 2 runes, draw 1 card, and advance to Main"
-                    : "Untap all permanents, draw 1 card, and advance to Main 1"}
+                  disabled={!live || !canStartTurn}
+                  title={isGuided && turnStarted
+                    ? "Start-of-turn steps already completed this turn"
+                    : mulliganPending && isGuided
+                      ? "Finish opening mulligan (Keep or Mulligan up to 2) before starting Turn 1"
+                      : table.game === "riftbound"
+                        ? `Awaken (ready all), score held battlefields, channel ${remainingChannels} rune${remainingChannels === 1 ? "" : "s"}${remainingDraws > 0 ? `, draw ${remainingDraws}` : " (skip T1 draw)"}, and advance to Main`
+                        : "Untap all permanents, draw 1 card, and advance to Main 1"}
                   onClick={() => act({ type: "auto_start_turn" })}
                 >
-                  {table.game === "riftbound" ? "Start turn" : "Untap & draw"}
+                  {isGuided && turnStarted
+                    ? "Turn started"
+                    : table.game === "riftbound"
+                      ? (expectedChannels === 3 ? "Start turn (3 runes)" : expectedDraws === 0 ? "Start turn (no draw)" : "Start turn")
+                      : "Untap & draw"}
                 </button>
               )}
               <button
                 type="button"
                 className="primary tt-pass-turn"
-                disabled={!live}
+                disabled={!live || (isGuided && (!isMyTurn || mulliganPending))}
                 onClick={() => act({ type: "pass_turn" })}
               >
                 Pass turn
@@ -832,11 +857,6 @@ export function TableBoard({
                       className={`tt-bf-location ${bf.contested ? "is-contested" : ""} ${dragging ? "is-drop-ready" : ""} ${dropZone === zoneId ? "is-drop-over" : ""}`}
                       {...dropProps(zoneId, zoneId)}
                     >
-                      {bf.card?.img_url && (
-                        <div className="tt-bf-bg" aria-hidden="true">
-                          <img src={bf.card.img_url} alt="" draggable={false} />
-                        </div>
-                      )}
                       <div
                         className="tt-bf-info"
                         onMouseEnter={(e) => bf.card && handleHoverStart(e, bf.card)}
@@ -1097,11 +1117,25 @@ export function TableBoard({
                         <button
                           type="button"
                           className="tt-mini-btn"
-                          disabled={!live || !(zones.rune_deck?.count)}
+                          disabled={!live || !(zones.rune_deck?.count) || !canNormalChannel}
+                          title={canNormalChannel
+                            ? `Channel 1 rune (${remainingChannels} left this turn)`
+                            : "Already channeled this turn's runes"}
                           onClick={() => act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom" })}
                         >
                           Channel
                         </button>
+                        {isGuided && !mulliganPending && !canNormalChannel && (zones.rune_deck?.count ?? 0) > 0 && (
+                          <button
+                            type="button"
+                            className="tt-mini-btn"
+                            disabled={!live}
+                            title="Channel 1 extra rune from a card effect"
+                            onClick={() => act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom", effect: true })}
+                          >
+                            +1 Effect
+                          </button>
+                        )}
                       </div>
                     </div>
                     <div className="tt-card-row">
@@ -1139,7 +1173,7 @@ export function TableBoard({
                       live={live}
                       dragActive={!!dragging}
                       isOver={dropZone === "rune_deck"}
-                      onClick={() => (zones.rune_deck?.count ?? 0) > 0 && act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom" })}
+                      onClick={() => (zones.rune_deck?.count ?? 0) > 0 && canNormalChannel && act({ type: "move", from_zone: "rune_deck", to_zone: "runes", position: "bottom" })}
                       onDragStartTop={setDragging}
                       onDragEndCard={() => { setDragging(null); setDropZone(null); }}
                       {...{
@@ -1157,7 +1191,7 @@ export function TableBoard({
                       live={live}
                       dragActive={!!dragging}
                       isOver={dropZone === "deck"}
-                      onClick={() => (zones.deck?.count ?? 0) > 0 && act({ type: "draw", count: 1 })}
+                      onClick={() => (zones.deck?.count ?? 0) > 0 && canNormalDraw && act({ type: "draw", count: 1 })}
                       onDragStartTop={setDragging}
                       onDragEndCard={() => { setDragging(null); setDropZone(null); }}
                       {...{
@@ -1335,20 +1369,64 @@ export function TableBoard({
             >
               <div className="tt-hand-meta">
                 <span className="table-eyebrow">Your hand ({hand.length})</span>
-                <p className="muted">Hover to read · Drag to play · Click to inspect</p>
-                <div className="tt-hand-actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={!live || !(zones[main]?.count)}
-                    onClick={() => act({ type: "draw", count: 1 })}
-                  >
-                    Draw (D)
-                  </button>
-                  <button type="button" disabled={!live} onClick={() => setMulliganOpen(true)}>
-                    Mulligan
-                  </button>
-                </div>
+                {!myMulliganDone ? (
+                  <>
+                    <p className="tt-mulligan-hint">Opening hand — keep or mulligan up to 2 cards.</p>
+                    <div className="tt-hand-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={!live}
+                        onClick={() => act({ type: "mulligan", card_ids: [] })}
+                      >
+                        Keep hand
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!live || hand.length === 0}
+                        onClick={() => { setMulliganPick([]); setMulliganOpen(true); }}
+                      >
+                        Mulligan (up to 2)
+                      </button>
+                    </div>
+                  </>
+                ) : waitingOnOthersMulligan ? (
+                  <p className="tt-mulligan-hint">Hand kept — waiting for opponent to keep or mulligan…</p>
+                ) : (
+                  <>
+                    <p className="muted">Hover to read · Drag to play · Click to inspect</p>
+                    <div className="tt-hand-actions">
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={!live || !(zones[main]?.count) || !canNormalDraw}
+                        title={canNormalDraw ? "Draw 1 card (D)" : "Turn draw already used — use +1 Effect for card abilities"}
+                        onClick={() => act({ type: "draw", count: 1 })}
+                      >
+                        Draw (D)
+                      </button>
+                      {isGuided && !canNormalDraw && (zones[main]?.count ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={!live}
+                          title="Draw 1 card from a card or battlefield effect"
+                          onClick={() => act({ type: "draw", count: 1, effect: true })}
+                        >
+                          +1 Effect
+                        </button>
+                      )}
+                      {(!isGuided || table.game === "magic") && (
+                        <button
+                          type="button"
+                          disabled={!live}
+                          onClick={() => { setMulliganPick([]); setMulliganOpen(true); }}
+                        >
+                          Mulligan
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
               <div className="tt-hand-cards">
                 {hand.length === 0 ? (
@@ -1795,29 +1873,81 @@ export function TableBoard({
       {/* Mulligan Modal */}
       {mulliganOpen && (
         <Modal onClose={() => setMulliganOpen(false)} label="Mulligan">
-          <form
-            className="table-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              act({ type: "mulligan", count: mulliganCount });
-              setMulliganOpen(false);
-            }}
-          >
-            <h2>Mulligan</h2>
-            <p className="muted">Shuffle your hand back into your {zoneLabel(main)} and draw a fresh hand.</p>
-            <div className="row">
-              <label htmlFor="mull-count">Draw count</label>
-              <input
-                id="mull-count"
-                type="number"
-                min={0}
-                max={(zones[main]?.count ?? 0) + hand.length}
-                value={mulliganCount}
-                onChange={(e) => setMulliganCount(Number(e.target.value))}
-              />
-            </div>
-            <button className="primary" disabled={!live}>Shuffle &amp; draw {mulliganCount}</button>
-          </form>
+          {table.game === "riftbound" ? (
+            <form
+              className="table-form tt-mulligan-modal"
+              onSubmit={(e) => {
+                e.preventDefault();
+                act({ type: "mulligan", card_ids: mulliganPick });
+                setMulliganOpen(false);
+                setMulliganPick([]);
+              }}
+            >
+              <h2>Riftbound Mulligan</h2>
+              <p className="muted">
+                Choose up to 2 cards from your hand to set aside. You&apos;ll draw that many new cards first, then recycle the chosen cards to the bottom of your Main Deck in random order.
+              </p>
+              <div className="tt-mulligan-grid">
+                {hand.map((entry) => {
+                  const picked = mulliganPick.includes(entry.instance_id);
+                  const disabled = !picked && mulliganPick.length >= 2;
+                  return (
+                    <button
+                      key={entry.instance_id}
+                      type="button"
+                      className={`tt-mulligan-card ${picked ? "is-picked" : ""}`}
+                      disabled={disabled}
+                      onClick={() => {
+                        setMulliganPick((prev) =>
+                          prev.includes(entry.instance_id)
+                            ? prev.filter((id) => id !== entry.instance_id)
+                            : prev.length < 2 ? [...prev, entry.instance_id] : prev,
+                        );
+                      }}
+                    >
+                      <span className="tt-mulligan-art">
+                        {entry.card.img_url ? <img src={entry.card.img_url} alt={entry.card.name} /> : <CardBack />}
+                        {picked && <span className="tt-mulligan-badge">Recycle</span>}
+                      </span>
+                      <strong>{entry.card.name}</strong>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="btns">
+                <button type="submit" className="primary" disabled={!live}>
+                  {mulliganPick.length === 0
+                    ? "Keep hand (0 recycled)"
+                    : `Recycle ${mulliganPick.length} & draw ${mulliganPick.length}`}
+                </button>
+                <button type="button" onClick={() => setMulliganOpen(false)}>Cancel</button>
+              </div>
+            </form>
+          ) : (
+            <form
+              className="table-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                act({ type: "mulligan", count: mulliganCount });
+                setMulliganOpen(false);
+              }}
+            >
+              <h2>Mulligan</h2>
+              <p className="muted">Shuffle your hand back into your {zoneLabel(main)} and draw a fresh hand.</p>
+              <div className="row">
+                <label htmlFor="mull-count">Draw count</label>
+                <input
+                  id="mull-count"
+                  type="number"
+                  min={0}
+                  max={(zones[main]?.count ?? 0) + hand.length}
+                  value={mulliganCount}
+                  onChange={(e) => setMulliganCount(Number(e.target.value))}
+                />
+              </div>
+              <button className="primary" disabled={!live}>Shuffle &amp; draw {mulliganCount}</button>
+            </form>
+          )}
         </Modal>
       )}
 
@@ -1959,12 +2089,16 @@ export function TableBoard({
             {table.game === "riftbound" ? (
               <>
                 <section>
+                  <h3>Opening hand &amp; Mulligan</h3>
+                  <p>Each player starts with <strong>4 cards</strong> in hand. Before Turn 1 begins, take up to one <strong>mulligan</strong>: choose up to 2 cards to set aside, draw that many replacements, then recycle the set-aside cards to the bottom of your Main Deck in random order (or click <strong>Keep hand</strong>).</p>
+                </section>
+                <section>
                   <h3>Turn order</h3>
                   <ol>
-                    <li><strong>Awaken</strong>: Ready all your exhausted units, gear, and runes (use <strong>Ready all</strong>).</li>
+                    <li><strong>Awaken</strong>: Ready all your exhausted units, gear, Legend, and runes.</li>
                     <li><strong>Beginning</strong>: Resolve start-of-turn triggers and score 1 point for each battlefield you hold.</li>
-                    <li><strong>Channel</strong>: Click <strong>Channel</strong> twice to move 2 runes from your Rune Deck into play.</li>
-                    <li><strong>Draw</strong>: Draw 1 card from your Main Deck (press <kbd>D</kbd>).</li>
+                    <li><strong>Channel</strong>: Channel <strong>2 runes</strong> from your Rune Deck into play (the player going last channels <strong>3 runes</strong> on their very first turn).</li>
+                    <li><strong>Draw</strong>: Draw <strong>1 card</strong> from your Main Deck (in 3–4 player games, the first player skips their Turn 1 draw).</li>
                     <li><strong>Main</strong>: Play units to your Base, cast spells/gear, move ready units to Battlefields, or hide cards face-down.</li>
                     <li><strong>End</strong>: Clear temporary damage, empty unused Rune Pool energy, and click <strong>Pass turn</strong>.</li>
                   </ol>

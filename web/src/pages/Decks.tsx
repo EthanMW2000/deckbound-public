@@ -5,6 +5,7 @@ import { useApp } from "../App";
 import type { AutoStyle, Card, Deck, DeckFormat, DeckStatus, Game } from "../types";
 import { FORMAT_LABEL, FORMATS, GAME_LABEL } from "../tabletop";
 import { CardBack, Domains, Icon, Modal, PageTabs, PillGroup, Select, useDecks } from "../ui";
+import { DiscoverDecks } from "./DiscoverDecks";
 import { TabletopLobby } from "./TableLobby";
 
 const STYLES: { id: AutoStyle; label: string; hint: string }[] = [
@@ -76,6 +77,7 @@ export default function Decks() {
   const isHousehold = me.workspace.kind === "household";
   const enabledGames: Game[] = me.capabilities.games?.length ? me.capabilities.games : ["riftbound", "magic"];
   const [game, setGame] = useState<Game>(enabledGames[0]);
+  const [section, setSection] = useState<"mine" | "discover">("mine");
   const [format, setFormat] = useState<DeckFormat>(FORMATS[enabledGames[0]][0]);
   const decks = useDecks(game);
   const nav = useNavigate();
@@ -98,6 +100,20 @@ export default function Decks() {
       {game === "riftbound" && <div className="actions"><button type="button" onClick={() => setAuto(true)}><Icon name="spark" />Build for me</button></div>}
     </div>
     <PageTabs label="Deck game" tabs={games} value={game} onChange={(next) => { setGame(next); setFormat(FORMATS[next][0]); }}>
+      <div className="decks-view-bar">
+        <PillGroup
+          label="Deck view"
+          value={section}
+          onChange={setSection}
+          options={[
+            { id: "mine", label: isHousehold ? "Workspace decks" : "My decks" },
+            { id: "discover", label: "Discover & Precons" },
+          ]}
+        />
+      </div>
+      {section === "discover" ? (
+        <DiscoverDecks game={game} />
+      ) : <>
       <form className="new-deck" onSubmit={create}>
         <input placeholder="New deck name" aria-label="New deck name" value={name} onChange={(e) => setName(e.target.value)} />
         {game === "magic" && <Select label="New deck format" hideLabel value={format} onChange={(v) => setFormat(v as DeckFormat)}
@@ -125,6 +141,7 @@ export default function Decks() {
           </div>
         </Link>)}
       </div>
+      </>}
     </PageTabs>
     {me.capabilities.tabletop !== false && <TabletopLobby />}
     {auto && <BuildForMe onClose={() => setAuto(false)} />}

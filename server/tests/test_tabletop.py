@@ -147,7 +147,7 @@ def test_start_sets_up_supported_game_zones(client, alice, friend, magic_cards, 
     t = create(client, host, game=game, format=deck_format)
     result(join(client, guest, t))
     if game == "riftbound":
-        cards = [{"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        cards = [{"card_id": "ogn-002", "qty": 6, "zone": "main"},
                  {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
                  {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"}]
         extras = {"legend_id": "ogn-001"}
@@ -170,8 +170,13 @@ def test_start_sets_up_supported_game_zones(client, alice, friend, magic_cards, 
     started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
     player = by_seat(started, 1)
     assert player["life"] == expected_life
-    assert player["zones"][library] == {"count": cards[0]["qty"]}
-    assert player["zones"]["hand"] == {"count": 0, "cards": []}
+    if game == "riftbound":
+        assert player["zones"][library] == {"count": cards[0]["qty"] - 4}
+        assert player["zones"]["hand"]["count"] == 4
+        assert player["mulligan_done"] is False
+    else:
+        assert player["zones"][library] == {"count": cards[0]["qty"]}
+        assert player["zones"]["hand"] == {"count": 0, "cards": []}
     assert len(player["zones"][playable]["cards"]) == 1
     if game == "riftbound":
         assert player["zones"]["rune_deck"] == {"count": 2}
@@ -318,7 +323,7 @@ def test_riftbound_shared_battlefields_playmat_turns_and_chain(client, alice, fr
     assert by_seat(guest_mat, 2)["playmat"] == "navori"
 
     cards = [
-        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-002", "qty": 8, "zone": "main"},
         {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
         {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
     ]
@@ -429,7 +434,7 @@ def test_undo_redo_and_hidden_info_guardrails(client, alice, friend):
     t = create(client, host, game="riftbound", format="standard")
     result(join(client, guest, t))
     cards = [
-        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-002", "qty": 6, "zone": "main"},
         {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
         {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
     ]
@@ -501,7 +506,7 @@ def test_face_down_hidden_cards_privacy_and_undo_lock(client, alice, friend):
     t = create(client, host, game="riftbound", format="standard")
     result(join(client, guest, t))
     cards = [
-        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
+        {"card_id": "ogn-002", "qty": 6, "zone": "main"},
         {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
         {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
     ]
@@ -549,7 +554,7 @@ def test_solo_tokens_autopay_conquer_and_start_turn(client, alice):
     assert t["capacity"] == 1
     assert t["rules_mode"] == "guided"
     cards = [
-        {"card_id": "ogn-002", "qty": 4, "zone": "main"},
+        {"card_id": "ogn-002", "qty": 8, "zone": "main"},
         {"card_id": "ogn-003", "qty": 4, "zone": "rune"},
         {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
     ]
@@ -564,19 +569,28 @@ def test_solo_tokens_autopay_conquer_and_start_turn(client, alice):
     assert started["status"] == "started"
     assert len(started["battlefields"]) == 2
     assert started["battlefields"][0]["card"]["id"] == "ogn-040"
+    assert by_seat(started, 1)["zones"]["hand"]["count"] == 4
+    assert by_seat(started, 1)["mulligan_done"] is False
+    assert started["turn"]["phase"] == "awaken"
 
     # Tokens endpoint returns a list (even when test DB has no Token supertype seeded)
     assert isinstance(result(client.get(f"/api/tables/{t['id']}/tokens", headers=host)), list)
 
     with client.websocket_connect(f"/ws/tables/{t['id']}", headers=host) as ws:
         recv(ws)
-        # Auto start turn -> channels 2 runes, draws 1 card, advances to main
+        # Keep opening hand first in Guided mode
+        ws.send_json({"type": "mulligan", "card_ids": []})
+        state = recv(ws)
+        assert by_seat(state, 1)["mulligan_done"] is True
+
+        # Auto start turn -> channels 2 runes, draws 1 card (4 -> 5), advances to main
         ws.send_json({"type": "auto_start_turn"})
         state = recv(ws)
         seat1 = by_seat(state, 1)
         assert state["turn"]["phase"] == "main"
+        assert state["turn"]["started"] is True
         assert seat1["zones"]["runes"]["count"] == 2
-        assert seat1["zones"]["hand"]["count"] == 1
+        assert seat1["zones"]["hand"]["count"] == 5
 
         # Auto-pay 1 Energy + 1 Power -> exhausts 1 rune and recycles 1 rune back to rune_deck
         ws.send_json({"type": "auto_pay_runes", "energy": 1, "power": 1, "label": "Test spell"})
@@ -611,42 +625,173 @@ def test_guided_mode_enforcement_and_host_toggle(client, alice, friend):
     }), 201)
     result(join(client, guest, t))
     cards = [
-        {"card_id": "ogn-002", "qty": 3, "zone": "main"},
-        {"card_id": "ogn-003", "qty": 2, "zone": "rune"},
+        {"card_id": "ogn-002", "qty": 10, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 6, "zone": "rune"},
         {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
     ]
     for headers in (host, guest):
         d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
         result(select(client, headers, t, deck_id=d["id"]))
-    result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    assert started["turn"]["phase"] == "awaken"
+    assert by_seat(started, 1)["zones"]["hand"]["count"] == 4
+    assert by_seat(started, 1)["zones"]["deck"]["count"] == 6
 
     ws_path = f"/ws/tables/{t['id']}"
     with client.websocket_connect(ws_path, headers=host) as owner:
         with client.websocket_connect(ws_path, headers=guest) as opponent:
+            ours = recv(owner)
+            theirs = recv(opponent)
+
+            # Before opening mulligan completes, Guided mode blocks draw and auto_start_turn
+            owner.send_json({"type": "draw", "count": 1})
+            assert owner.receive_json()["status"] == 409
+            owner.send_json({"type": "auto_start_turn"})
+            assert owner.receive_json()["status"] == 409
+
+            # Riftbound mulligan: cannot recycle >2 cards
+            p1_hand = [c["instance_id"] for c in by_seat(ours, 1)["zones"]["hand"]["cards"]]
+            owner.send_json({"type": "mulligan", "card_ids": p1_hand[:3]})
+            assert owner.receive_json()["status"] == 422
+
+            # Recycle 2 cards -> draws 2 fresh cards first (never redrawing recycled ones), hand stays 4
+            recycled = p1_hand[:2]
+            owner.send_json({"type": "mulligan", "card_ids": recycled})
+            ours, theirs = recv(owner), recv(opponent)
+            p1_after = [c["instance_id"] for c in by_seat(ours, 1)["zones"]["hand"]["cards"]]
+            assert len(p1_after) == 4
+            assert not (set(recycled) & set(p1_after))
+            assert by_seat(ours, 1)["mulligan_done"] is True
+            assert ours["can_undo"] is False
+
+            # Cannot mulligan a second time in Guided mode
+            owner.send_json({"type": "mulligan", "card_ids": []})
+            assert owner.receive_json()["status"] == 409
+
+            # Opponent keeps opening hand
+            opponent.send_json({"type": "mulligan", "card_ids": []})
+            ours, theirs = recv(owner), recv(opponent)
+            assert by_seat(theirs, 2)["mulligan_done"] is True
+
+            # Seat 1 Turn 1: Start turn channels 2 runes and draws 1 card (hand 4 -> 5)
+            owner.send_json({"type": "auto_start_turn"})
+            ours, theirs = recv(owner), recv(opponent)
+            assert ours["turn"]["phase"] == "main"
+            assert ours["turn"]["started"] is True
+            assert by_seat(ours, 1)["zones"]["runes"]["count"] == 2
+            assert by_seat(ours, 1)["zones"]["hand"]["count"] == 5
+
+            # Guided mode blocks double Start turn, extra normal Draw, and extra normal Channel
+            owner.send_json({"type": "auto_start_turn"})
+            assert owner.receive_json()["status"] == 409
+            owner.send_json({"type": "draw", "count": 1})
+            assert owner.receive_json()["status"] == 409
+            owner.send_json({"type": "move", "from_zone": "rune_deck", "to_zone": "runes"})
+            assert owner.receive_json()["status"] == 409
+
+            # Explicit effect draw & effect channel are allowed for card abilities
+            owner.send_json({"type": "draw", "count": 1, "effect": True})
+            ours, _ = recv(owner), recv(opponent)
+            assert by_seat(ours, 1)["zones"]["hand"]["count"] == 6
+            owner.send_json({"type": "move", "from_zone": "rune_deck", "to_zone": "runes", "effect": True})
+            ours, _ = recv(owner), recv(opponent)
+            assert by_seat(ours, 1)["zones"]["runes"]["count"] == 3
+
+            # Guided mode blocks non-active seat from drawing, passing turn, or playing to Base out-of-turn
+            opp_card_id = by_seat(theirs, 2)["zones"]["hand"]["cards"][0]["instance_id"]
+            opponent.send_json({"type": "draw", "count": 1})
+            assert opponent.receive_json()["status"] == 409
+            opponent.send_json({"type": "pass_turn"})
+            assert opponent.receive_json()["status"] == 409
+            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": opp_card_id})
+            assert opponent.receive_json()["status"] == 409
+
+            # Seat 1 adds energy then passes turn -> rune pool clears, Seat 2 Turn 2 expects 3 runes + 1 draw
+            owner.send_json({"type": "rune_pool", "energy": 2})
             recv(owner)
             recv(opponent)
+            owner.send_json({"type": "pass_turn"})
+            ours, theirs = recv(owner), recv(opponent)
+            assert by_seat(ours, 1)["rune_pool"] == {"energy": 0, "power": {}}
+            assert theirs["turn"]["active_seat"] == 2
+            assert theirs["turn"]["number"] == 2
+            assert theirs["turn"]["phase"] == "awaken"
+            assert theirs["turn"]["expected_channels"] == 3
+            assert theirs["turn"]["expected_draws"] == 1
 
-            opponent.send_json({"type": "draw", "count": 1})
+            # Seat 2 channels 1 manually then hits Start turn -> channels only remaining 2 (total 3, no double-channel!)
+            opponent.send_json({"type": "move", "from_zone": "rune_deck", "to_zone": "runes"})
+            recv(owner)
+            recv(opponent)
+            opponent.send_json({"type": "auto_start_turn"})
             _, theirs = recv(owner), recv(opponent)
-            opp_card_id = by_seat(theirs, 2)["zones"]["hand"]["cards"][0]["instance_id"]
+            assert by_seat(theirs, 2)["zones"]["runes"]["count"] == 3
+            assert by_seat(theirs, 2)["zones"]["hand"]["count"] == 5
 
-            # Guided mode blocks non-active seat from passing turn or playing to Base out-of-turn
-            opponent.send_json({"type": "pass_turn"})
-            err = opponent.receive_json()
-            assert err["type"] == "error" and err["status"] == 409
-
-            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": opp_card_id})
-            err2 = opponent.receive_json()
-            assert err2["type"] == "error" and err2["status"] == 409
-
-            # Host switches to freeform -> opponent can now move freely
+            # Host switches to freeform -> seat 1 can now move out-of-turn freely
             owner.send_json({"type": "set_rules_mode", "rules_mode": "freeform"})
             ours, theirs = recv(owner), recv(opponent)
             assert ours["rules_mode"] == "freeform"
 
-            opponent.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": opp_card_id})
-            _, theirs = recv(owner), recv(opponent)
-            assert by_seat(theirs, 2)["zones"]["board"]["count"] == 1
+            p1_card = by_seat(ours, 1)["zones"]["hand"]["cards"][0]["instance_id"]
+            owner.send_json({"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": p1_card})
+            ours, _ = recv(owner), recv(opponent)
+            assert by_seat(ours, 1)["zones"]["board"]["count"] == 1
+
+
+def test_riftbound_three_player_first_turn_rules(client, alice, bob, friend):
+    host, p2, p3 = alice[0], bob[0], friend[0]
+    t = result(client.post("/api/tables", headers=host, json={
+        "name": "Skirmish 3P", "game": "riftbound", "format": "standard",
+        "mode": "any", "rules_mode": "guided", "capacity": 3,
+    }), 201)
+    result(join(client, p2, t))
+    result(join(client, p3, t))
+    cards = [
+        {"card_id": "ogn-002", "qty": 10, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 6, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, p2, p3):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    assert started["turn"]["expected_channels"] == 2
+    assert started["turn"]["expected_draws"] == 0
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as ws1, \
+         client.websocket_connect(ws_path, headers=p2) as ws2, \
+         client.websocket_connect(ws_path, headers=p3) as ws3:
+        recv(ws1)
+        recv(ws2)
+        recv(ws3)
+
+        def step(sock, payload):
+            sock.send_json(payload)
+            return recv(ws1), recv(ws2), recv(ws3)
+
+        for ws in (ws1, ws2, ws3):
+            step(ws, {"type": "mulligan", "card_ids": []})
+
+        # P1 skips Turn 1 draw in 3-player Skirmish
+        ws1.send_json({"type": "draw", "count": 1})
+        assert ws1.receive_json()["status"] == 409
+        s1, _, _ = step(ws1, {"type": "auto_start_turn"})
+        assert by_seat(s1, 1)["zones"]["runes"]["count"] == 2
+        assert by_seat(s1, 1)["zones"]["hand"]["count"] == 4
+
+        # P2 gets normal 2 runes + 1 draw on Turn 2
+        step(ws1, {"type": "pass_turn"})
+        _, s2, _ = step(ws2, {"type": "auto_start_turn"})
+        assert by_seat(s2, 2)["zones"]["runes"]["count"] == 2
+        assert by_seat(s2, 2)["zones"]["hand"]["count"] == 5
+
+        # P3 (last player) gets 3 runes + 1 draw on Turn 3
+        step(ws2, {"type": "pass_turn"})
+        _, _, s3 = step(ws3, {"type": "auto_start_turn"})
+        assert by_seat(s3, 3)["zones"]["runes"]["count"] == 3
+        assert by_seat(s3, 3)["zones"]["hand"]["count"] == 5
 
 
 

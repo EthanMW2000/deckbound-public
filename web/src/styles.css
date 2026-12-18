@@ -686,3 +686,17 @@ abbr.kw { text-decoration: underline dotted rgba(240, 168, 121, .6); text-underl
 .members .entry .entry-main { flex: 1; }
 .invite-row { padding: 10px 0; border-top: 1px solid var(--line); }
 @media (max-width: 860px) { .household { grid-template-columns: minmax(0, 1fr); } }
+
+/* ---------- Discover & Official Precons ---------- */
+.decks-view-bar { display: flex; align-items: center; justify-content: space-between; margin: 14px 0 12px; }
+.discover-wrap { display: grid; gap: 14px; }
+.discover-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.discover-bar input[type="search"] { flex: 1 1 240px; min-width: 200px; }
+.discover-card .deck-card-body { display: flex; flex-direction: column; flex: 1; }
+.precon-modal { display: grid; gap: 12px; width: min(760px, 86vw); max-height: 78vh; overflow: auto; }
+.precon-modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding-right: 36px; flex-wrap: wrap; }
+.precon-modal-head h2 { margin: 0 0 4px; }
+.precon-card-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+.precon-zone h4 { margin: 0 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--copper); }
+.precon-zone ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.precon-zone li { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; padding: 4px 8px; border-radius: 5px; background: rgba(255, 255, 255, 0.03); }

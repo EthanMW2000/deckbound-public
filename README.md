@@ -63,6 +63,7 @@ web app automatically adapts its UI.
 | `CATALOG_SYNC` | `1` | Enable background catalog & price sync (`0` to disable) |
 | `CATALOG_SYNC_HOURS` | `24` | Hours between background catalog refreshes |
 | `WARM_CARD_IMAGES` | matches `CATALOG_SYNC` | Pre-warm local card image cache in the background (`0` to download only on demand) |
+| `WARM_MAGIC_IMAGES` | `owned` | Magic background image cache scope: `owned` (only cards in collections/decks), `unique` (~3 GB, one printing per card), or `all` (~10 GB, every printing) |
 | `ANTHROPIC_API_KEY` | (none) | Required to activate the Claude deck coach |
 | `CLAUDE_MODEL_SMART` | `claude-sonnet-5-5` | Claude model for the deck coach |
 | `AI_CALLS_PER_HOUR` | `60` | Per-user hourly deck coach cap |
@@ -80,8 +81,12 @@ web app automatically adapts its UI.
 - **Theory vs. Owned decks:** New decks start as **Theory** (honor-system lists). Marking a deck **Owned** enforces
   unreserved workspace collection copies and computes its collection-verified badge live.
 - **Catalogs & images:** Riftbound data and prices sync from RiftHunt (`https://api.rifthunt.com/bulk/cards`,
-  `/bulk/prices`); Magic data syncs from Scryfall's free bulk data (`default_cards`, paper printings only). Card images
-  are cached locally in `card-images/` beside the SQLite database and served by Deckbound.
+  `/bulk/prices`); Magic data syncs from Scryfall's free bulk data (`default_cards`, paper printings only) with SQLite
+  FTS5 full-text search. Zero card images are stored in git — images are downloaded on demand (or pre-warmed via
+  `WARM_CARD_IMAGES` / `WARM_MAGIC_IMAGES=owned|unique|all`) into `card-images/` beside the SQLite database and served
+  by Deckbound.
+- **Discover & official precons:** Browse and one-click import official Riftbound and Magic preconstructed decks or
+  clone decks shared on your server from the **Decks → Discover & Precons** view.
 - **Tabletop sandbox:** Hosts can create 2–4 seat tables for Riftbound (`standard`) or Magic (`commander`,
   `constructed`) and share a table invite code with any signed-in player on the server without granting workspace access.
   Includes spatial playmats, hover-to-enlarge card previews, turn/phase tracking, Stack/Chain, and Undo/Redo with

@@ -54,6 +54,11 @@ export type TableTurn = {
   phase: string;
   priority_seat: number;
   showdown: boolean;
+  started?: boolean;
+  channeled?: number;
+  drawn?: number;
+  expected_channels?: number;
+  expected_draws?: number;
 };
 export type TableStackItem = {
   id: string;
@@ -76,6 +81,7 @@ export type TableSeat = {
   life?: number;
   counters?: Record<string, number>;
   rune_pool?: RunePoolState;
+  mulligan_done?: boolean;
   zones?: Record<string, TableZone>;
 };
 export type TableState = {
@@ -103,8 +109,9 @@ export type TableState = {
   invite_code?: string;
 };
 export type TableAction =
-  | { type: "draw" | "mulligan"; count: number }
-  | { type: "move"; from_zone: string; to_zone: string; card_id?: string; position: "top" | "bottom"; row?: "front" | "back"; face_down?: boolean }
+  | { type: "draw"; count: number; effect?: boolean }
+  | { type: "mulligan"; count?: number; card_ids?: string[] }
+  | { type: "move"; from_zone: string; to_zone: string; card_id?: string; position: "top" | "bottom"; row?: "front" | "back"; face_down?: boolean; effect?: boolean }
   | { type: "flip"; zone: string; card_id: string; face_down: boolean }
   | { type: "tap"; zone: string; card_id: string; tapped: boolean }
   | { type: "counter"; name: string; value: number; zone?: string; card_id?: string }

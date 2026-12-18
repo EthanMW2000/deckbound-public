@@ -110,7 +110,7 @@ class CardImageCache:
         return path, media_type
 
     async def warm(self, sources: Iterable[str], concurrency: int = WARM_CONCURRENCY) -> tuple[int, int]:
-        """Pre-downloads uncached card art at low concurrency so interactive requests stay fast."""
+        """Pre-downloads uncached card art with a fixed worker pool so interactive requests stay fast."""
         pending: list[str] = []
         seen: set[str] = set()
         for source in sources:
@@ -126,19 +126,33 @@ class CardImageCache:
         if not pending:
             return 0, 0
 
-        gate = asyncio.Semaphore(max(1, concurrency))
+        total = len(pending)
+        log.info("card image warm starting: %d uncached images queued", total)
+        idx = 0
         downloaded = 0
         failed = 0
+        consecutive_failures = 0
 
-        async def fetch_one(src: str) -> None:
-            nonlocal downloaded, failed
-            async with gate:
+        async def worker() -> None:
+            nonlocal idx, downloaded, failed, consecutive_failures
+            while True:
+                if idx >= total:
+                    return
+                src = pending[idx]
+                idx += 1
                 try:
                     await self.get(src)
                     downloaded += 1
+                    consecutive_failures = 0
+                    if downloaded % 2500 == 0:
+                        log.info("card image warm progress: %d/%d downloaded (%d failed)", downloaded, total, failed)
                 except (ImageUnavailable, httpx.HTTPError, TimeoutError, OSError):
                     failed += 1
+                    consecutive_failures += 1
+                    if consecutive_failures >= 8:
+                        await asyncio.sleep(min(10.0, 0.5 * consecutive_failures))
 
-        await asyncio.gather(*(fetch_one(src) for src in pending))
-        log.info("card image warm finished: %d downloaded, %d failed (%d queued)", downloaded, failed, len(pending))
+        workers = [asyncio.create_task(worker()) for _ in range(max(1, min(concurrency, total)))]
+        await asyncio.gather(*workers)
+        log.info("card image warm finished: %d downloaded, %d failed (%d queued)", downloaded, failed, total)
         return downloaded, failed

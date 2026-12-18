@@ -272,12 +272,15 @@ def router(db, authenticate, load_deck) -> APIRouter:
                 if not summary["eligible"]:
                     raise HTTPException(409, error)
                 life = 40 if state["format"] == "commander" else 20 if state["game"] == "magic" else 0
+                seat_zones = tt.build_zones(deck)
+                tt.deal_opening_hand(state["game"], seat_zones)
                 seat_data = {k: seat[k] for k in ("seat", "user_id", "display_name")} | {
-                    "deck": summary, "zones": tt.build_zones(deck), "life": life, "counters": {},
+                    "deck": summary, "zones": seat_zones, "life": life, "counters": {},
                     "playmat": seat.get("playmat"), "battlefield_id": seat.get("battlefield_id"),
                 }
                 if state["game"] == "riftbound":
                     seat_data["rune_pool"] = {"energy": 0, "power": {}}
+                    seat_data["mulligan_done"] = False
                 seats.append(seat_data)
             battlefields = tt.build_battlefields(state["game"], seats)
             turn = tt.initial_turn(state["game"], seats)

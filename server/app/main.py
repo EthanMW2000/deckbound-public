@@ -38,6 +38,7 @@ from . import (
     features,
     meta,
     oidc,
+    precons,
     riftbound_kb,
     rules_riftbound,
     scryfall,
@@ -209,11 +210,22 @@ def init_db() -> None:
             conn.execute("ALTER TABLE decks ADD COLUMN format TEXT NOT NULL DEFAULT 'standard'")
         if "extra" not in columns("cards"):
             conn.execute("ALTER TABLE cards ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'")
+        fts_ready = conn.execute("SELECT value FROM meta WHERE key = 'cards_fts_v1'").fetchone()
+        if not fts_ready:
+            conn.executescript("""
+                DROP TRIGGER IF EXISTS cards_ai;
+                DROP TRIGGER IF EXISTS cards_ad;
+                DROP TRIGGER IF EXISTS cards_au;
+            """)
         if "search_name" not in columns("cards"):
             conn.execute("ALTER TABLE cards ADD COLUMN search_name TEXT NOT NULL DEFAULT ''")
-        conn.executemany("UPDATE cards SET search_name = ? WHERE id = ?", [
-            (catalog.card_search_name(r["clean_name"], json.loads(r["tags"] or "[]")), r["id"])
-            for r in conn.execute("SELECT id, clean_name, tags FROM cards WHERE search_name = ''")])
+        backfill = [
+            (sn, r["id"])
+            for r in conn.execute("SELECT id, clean_name, tags FROM cards WHERE search_name = ''")
+            if (sn := catalog.card_search_name(r["clean_name"], json.loads(r["tags"] or "[]")))
+        ]
+        if backfill:
+            conn.executemany("UPDATE cards SET search_name = ? WHERE id = ?", backfill)
         if "is_admin" not in columns("users"):
             conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
         for table in ("decks", "copies", "activity"):
@@ -231,6 +243,43 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS decks_workspace ON decks(workspace_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS copies_workspace_card ON copies(workspace_id, card_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS activity_workspace ON activity(workspace_id, id DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS cards_game_order ON cards(game, set_code, num, variant)")
+        conn.execute("CREATE INDEX IF NOT EXISTS cards_game_clean ON cards(game, clean_name)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS precons_cache (
+                key TEXT PRIMARY KEY,
+                fetched_at INTEGER NOT NULL,
+                data TEXT NOT NULL
+            )
+        """)
+        conn.executescript("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS cards_fts USING fts5(
+                name, clean_name, search_name, text,
+                content='cards', content_rowid='rowid',
+                tokenize='unicode61'
+            );
+        """)
+        card_count = conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0]
+        docsize_count = conn.execute("SELECT COUNT(*) FROM cards_fts_docsize").fetchone()[0]
+        if not fts_ready or docsize_count != card_count:
+            conn.execute("INSERT INTO cards_fts(cards_fts) VALUES('rebuild')")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES ('cards_fts_v1', '1')")
+        conn.executescript("""
+            CREATE TRIGGER IF NOT EXISTS cards_ai AFTER INSERT ON cards BEGIN
+                INSERT INTO cards_fts(rowid, name, clean_name, search_name, text)
+                VALUES (new.rowid, new.name, new.clean_name, new.search_name, new.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cards_ad AFTER DELETE ON cards BEGIN
+                INSERT INTO cards_fts(cards_fts, rowid, name, clean_name, search_name, text)
+                VALUES ('delete', old.rowid, old.name, old.clean_name, old.search_name, old.text);
+            END;
+            CREATE TRIGGER IF NOT EXISTS cards_au AFTER UPDATE ON cards BEGIN
+                INSERT INTO cards_fts(cards_fts, rowid, name, clean_name, search_name, text)
+                VALUES ('delete', old.rowid, old.name, old.clean_name, old.search_name, old.text);
+                INSERT INTO cards_fts(rowid, name, clean_name, search_name, text)
+                VALUES (new.rowid, new.name, new.clean_name, new.search_name, new.text);
+            END;
+        """)
         _reconcile_all_copy_assignments(conn)
         conn.commit()
     finally:
@@ -333,9 +382,10 @@ SYNCS = {"riftbound": (sync_catalog, "catalog_synced"), "magic": (sync_magic, "m
 
 
 def _warm_image_sources() -> list[str]:
-    """All Riftbound cards plus Magic cards that appear in any collection or deck."""
+    """Riftbound + owned/deck Magic cards first, then Magic catalog based on WARM_MAGIC_IMAGES (all|unique|owned)."""
+    magic_scope = os.environ.get("WARM_MAGIC_IMAGES", "owned").strip().lower()
     with db() as conn:
-        rows = conn.execute(
+        priority = conn.execute(
             "SELECT DISTINCT img_url FROM cards "
             "WHERE img_url != '' AND ("
             "  game = 'riftbound' "
@@ -343,7 +393,21 @@ def _warm_image_sources() -> list[str]:
             "  OR id IN (SELECT card_id FROM deck_cards)"
             ")"
         ).fetchall()
-    return [r[0] for r in rows]
+        urls = [r[0] for r in priority]
+        if features.game_enabled("magic"):
+            if magic_scope == "unique":
+                extra = conn.execute(
+                    "SELECT img_url FROM cards "
+                    "WHERE game = 'magic' AND img_url != '' "
+                    "GROUP BY CASE WHEN oracle_id != '' THEN oracle_id ELSE clean_name END"
+                ).fetchall()
+                urls.extend(r[0] for r in extra)
+            elif magic_scope == "all":
+                extra = conn.execute(
+                    "SELECT DISTINCT img_url FROM cards WHERE game = 'magic' AND img_url != ''"
+                ).fetchall()
+                urls.extend(r[0] for r in extra)
+    return urls
 
 
 def _schedule_image_warm(app: FastAPI) -> None:
@@ -1034,13 +1098,20 @@ def search_cards(q: str = "", type: str = "", domain: str = "", set: str = "", o
                  game: Game = "riftbound", limit: int = 60, offset: int = 0,
                  c: Caller = Depends(caller)) -> list[Card]:
     where, args = ["c.game = ?", "c.type != ''"], [c.workspace_id, game]
+    fts_terms: list[str] = []
     for word in q.split():
-        if key := catalog.search_key(word):
+        tokens = re.findall(r"[A-Za-z0-9]+", word)
+        if tokens and all(len(t) >= 2 for t in tokens) and re.fullmatch(r"[A-Za-z0-9'\-]+", word):
+            fts_terms.extend(f'"{t}"*' for t in tokens)
+        elif key := catalog.search_key(word):
             where.append("(c.search_name LIKE ? OR c.text LIKE ?)")
             args += [f"%{key}%", f"%{word}%"]
         else:
             where.append("c.text LIKE ?")
             args.append(f"%{word}%")
+    if fts_terms:
+        where.append("c.rowid IN (SELECT rowid FROM cards_fts WHERE cards_fts MATCH ?)")
+        args.append(" ".join(fts_terms))
     if type:
         where.append("c.type = ?")
         args.append(type)
@@ -2396,6 +2467,246 @@ def _load_table_deck(conn: sqlite3.Connection, workspace_id: str, deck_id: str) 
         return load_deck(conn, workspace_id, deck_id)
     finally:
         image_origin.reset(token)
+
+
+# --- discover & official precons -----------------------------------------------------------------
+
+
+class PreconImportIn(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    status: Literal["idea", "built"] = "idea"
+
+
+@app.get("/api/discover/precons")
+async def discover_precons(
+    game: Game = "riftbound",
+    q: str = "",
+    type: str = "",
+    limit: int = 40,
+    offset: int = 0,
+    c: Caller = Depends(caller),
+) -> dict:
+    with db() as conn:
+        items = await precons.fetch_magic_index(conn) if game == "magic" else precons.list_riftbound_precons(conn)
+    types = sorted({str(i.get("type") or "") for i in items if i.get("type")})
+    if type:
+        t_low = type.strip().lower()
+        items = [i for i in items if (i.get("type") or "").lower() == t_low]
+    if q.strip():
+        terms = q.strip().lower().split()
+        items = [
+            i for i in items
+            if all(
+                t in f"{i.get('name', '')} {i.get('code', '')} {i.get('type', '')} {i.get('description', '')}".lower()
+                for t in terms
+            )
+        ]
+    def _card_img(card_id: str | None, source: str | None) -> str | None:
+        if not card_id or not source:
+            return source or None
+        return f"{image_origin.get()}/api/card-images/{card_id}?v={card_images.source_key(source)[:16]}"
+
+    total = len(items)
+    page = items[max(0, offset):max(0, offset) + min(max(limit, 1), 100)]
+    return {
+        "items": [
+            {**i, "img_url": _card_img(i.get("legend_id"), i.get("img_url"))} if i.get("img_url") else i
+            for i in page
+        ],
+        "total": total,
+        "types": types,
+    }
+
+
+async def _resolve_precon(conn: sqlite3.Connection, precon_id: str) -> dict:
+    if precon_id.startswith("mtg:"):
+        raw = await precons.fetch_magic_deck(conn, precon_id[4:])
+        return precons.resolve_magic_precon(conn, raw)
+    if precon_id.startswith("rb:"):
+        return precons.resolve_riftbound_precon(conn, precon_id)
+    raise HTTPException(404, "Unknown precon identifier.")
+
+
+@app.get("/api/discover/precons/{precon_id}")
+async def discover_precon_detail(precon_id: str, c: Caller = Depends(caller)) -> dict:
+    with db() as conn:
+        resolved = await _resolve_precon(conn, precon_id)
+        card_ids = {l["card_id"] for l in resolved["lines"]}
+        if resolved.get("legend_id"):
+            card_ids.add(resolved["legend_id"])
+        if resolved.get("champion_id"):
+            card_ids.add(resolved["champion_id"])
+        cards_map: dict[str, dict] = {}
+        owned_map: dict[str, int] = {}
+        if card_ids:
+            id_list = list(card_ids)
+            for cid in id_list:
+                card = get_card(conn, c.workspace_id, cid)
+                if card:
+                    cards_map[cid] = card
+            for i in range(0, len(id_list), 400):
+                chunk = id_list[i:i + 400]
+                ph = ",".join("?" * len(chunk))
+                for r in conn.execute(
+                    f"SELECT card_id, SUM(qty) AS n FROM copies WHERE workspace_id = ? AND card_id IN ({ph}) GROUP BY card_id",
+                    [c.workspace_id, *chunk],
+                ):
+                    owned_map[r["card_id"]] = int(r["n"] or 0)
+        lines = []
+        for l in resolved["lines"]:
+            card = cards_map.get(l["card_id"])
+            if card:
+                lines.append({
+                    "card": card,
+                    "qty": l["qty"],
+                    "zone": l["zone"],
+                    "owned": owned_map.get(card["id"], 0),
+                })
+        return {
+            "id": resolved["id"],
+            "game": resolved["game"],
+            "format": resolved["format"],
+            "name": resolved["name"],
+            "code": resolved.get("code", ""),
+            "type": resolved.get("type", ""),
+            "release_date": resolved.get("release_date", ""),
+            "source": resolved.get("source", ""),
+            "description": resolved.get("description", ""),
+            "legend": cards_map.get(resolved["legend_id"]) if resolved.get("legend_id") else None,
+            "champion": cards_map.get(resolved["champion_id"]) if resolved.get("champion_id") else None,
+            "cards": lines,
+            "unmatched": resolved.get("unmatched", []),
+        }
+
+
+@app.post("/api/discover/precons/{precon_id}/import", response_model=DeckOut, status_code=201)
+async def import_precon_deck(precon_id: str, body: PreconImportIn = PreconImportIn(), c: Caller = Depends(caller)) -> DeckOut:
+    with db() as conn:
+        resolved = await _resolve_precon(conn, precon_id)
+        did = str(uuid.uuid4())
+        ts = now_iso()
+        deck_name = (body.name or resolved["name"]).strip()[:120] or resolved["name"]
+        conn.execute(
+            "INSERT INTO decks (id, game, format, name, legend_id, champion_id, owner_id, status, notes, created_at, updated_at, workspace_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                did,
+                resolved["game"],
+                resolved["format"],
+                deck_name,
+                resolved.get("legend_id"),
+                resolved.get("champion_id"),
+                c.user_id,
+                body.status,
+                f"Imported from {resolved.get('source', 'Official Precon')} ({resolved.get('code', '')}).".strip(),
+                ts,
+                ts,
+                c.workspace_id,
+            ),
+        )
+        merged: dict[tuple[str, str], int] = {}
+        for l in resolved["lines"]:
+            key = (l["card_id"], l["zone"])
+            merged[key] = merged.get(key, 0) + int(l["qty"])
+        conn.executemany(
+            "INSERT INTO deck_cards (deck_id, card_id, zone, qty) VALUES (?, ?, ?, ?)",
+            [(did, cid, zone, qty) for (cid, zone), qty in merged.items() if qty > 0],
+        )
+        _log(conn, c, f"imported precon {deck_name}")
+        conn.commit()
+        return load_deck(conn, c.workspace_id, did)
+
+
+@app.get("/api/discover/community")
+def discover_community_decks(
+    game: Game = "riftbound",
+    q: str = "",
+    limit: int = 30,
+    c: Caller = Depends(caller),
+) -> list[dict]:
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT d.id, d.game, d.format, d.name, d.status, d.workspace_id, d.updated_at,
+                   u.display_name AS owner_name,
+                   l.id AS legend_id, l.name AS legend_name, l.img_url AS legend_img, l.domains AS legend_domains,
+                   (SELECT COALESCE(SUM(qty), 0) FROM deck_cards dc WHERE dc.deck_id = d.id) AS card_count,
+                   (SELECT c2.id FROM deck_cards dc2 JOIN cards c2 ON c2.id = dc2.card_id
+                    WHERE dc2.deck_id = d.id AND dc2.zone = 'commander' LIMIT 1) AS commander_id,
+                   (SELECT c2.img_url FROM deck_cards dc2 JOIN cards c2 ON c2.id = dc2.card_id
+                    WHERE dc2.deck_id = d.id AND dc2.zone = 'commander' LIMIT 1) AS commander_img,
+                   (SELECT c2.name FROM deck_cards dc2 JOIN cards c2 ON c2.id = dc2.card_id
+                    WHERE dc2.deck_id = d.id AND dc2.zone = 'commander' LIMIT 1) AS commander_name
+            FROM decks d
+            LEFT JOIN users u ON u.id = d.owner_id
+            LEFT JOIN cards l ON l.id = d.legend_id
+            WHERE d.game = ?
+              AND (SELECT COALESCE(SUM(qty), 0) FROM deck_cards dc WHERE dc.deck_id = d.id) > 0
+            ORDER BY d.updated_at DESC
+            LIMIT ?
+            """,
+            (game, min(max(limit, 1), 100)),
+        ).fetchall()
+    terms = q.strip().lower().split()
+    out = []
+    for r in rows:
+        lead_name = r["legend_name"] or r["commander_name"] or ""
+        hay = f"{r['name']} {lead_name} {r['owner_name'] or ''} {r['format']}".lower()
+        if terms and not all(t in hay for t in terms):
+            continue
+        lead_id = r["legend_id"] or r["commander_id"] or ""
+        img = r["legend_img"] or r["commander_img"] or ""
+        out.append({
+            "id": r["id"],
+            "game": r["game"],
+            "format": r["format"],
+            "name": r["name"],
+            "status": r["status"],
+            "owner_name": r["owner_name"] or "Deckbound player",
+            "lead_name": lead_name or None,
+            "img_url": f"{image_origin.get()}/api/card-images/{lead_id}?v={card_images.source_key(img)[:16]}" if (lead_id and img) else None,
+            "domains": json.loads(r["legend_domains"] or "[]") if r["legend_domains"] else [],
+            "card_count": int(r["card_count"] or 0),
+            "is_yours": r["workspace_id"] == c.workspace_id,
+            "updated_at": r["updated_at"],
+        })
+    return out
+
+
+@app.post("/api/discover/community/{deck_id}/clone", response_model=DeckOut, status_code=201)
+def clone_community_deck(deck_id: str, c: Caller = Depends(caller)) -> DeckOut:
+    with db() as conn:
+        src = conn.execute("SELECT * FROM decks WHERE id = ?", (deck_id,)).fetchone()
+        if not src:
+            raise HTTPException(404, "Deck not found.")
+        did = str(uuid.uuid4())
+        ts = now_iso()
+        new_name = f"{src['name']} (Copy)"[:120]
+        conn.execute(
+            "INSERT INTO decks (id, game, format, name, legend_id, champion_id, owner_id, status, notes, created_at, updated_at, workspace_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'idea', ?, ?, ?, ?)",
+            (
+                did,
+                src["game"],
+                src["format"],
+                new_name,
+                src["legend_id"],
+                src["champion_id"],
+                c.user_id,
+                f"Cloned from {src['name']}.",
+                ts,
+                ts,
+                c.workspace_id,
+            ),
+        )
+        lines = conn.execute("SELECT card_id, zone, qty FROM deck_cards WHERE deck_id = ?", (deck_id,)).fetchall()
+        conn.executemany(
+            "INSERT INTO deck_cards (deck_id, card_id, zone, qty) VALUES (?, ?, ?, ?)",
+            [(did, r["card_id"], r["zone"], r["qty"]) for r in lines],
+        )
+        _log(conn, c, f"cloned deck {new_name}")
+        conn.commit()
+        return load_deck(conn, c.workspace_id, did)
 
 
 app.include_router(table_routes.router(db, caller, _load_table_deck))

@@ -151,10 +151,35 @@ def initial_turn(game: Game, seats: list[dict]) -> dict:
     return {
         "active_seat": first,
         "number": 1,
-        "phase": "main1" if game == "magic" else "main",
+        "phase": "beginning" if game == "magic" else "awaken",
         "priority_seat": first,
         "showdown": False,
+        "started": False,
+        "channeled": 0,
+        "drawn": 0,
     }
+
+
+def _turn_quotas(state: dict, active_seat: int) -> tuple[int, int]:
+    """Return (expected_channels, expected_draws) for the active seat's current turn."""
+    game: Game = state["game"]
+    if game != "riftbound":
+        return (0, 1)
+    ordered = sorted(s["seat"] for s in state["seats"])
+    n = len(ordered)
+    turn_num = (state.get("turn") or {}).get("number", 1)
+    is_last_first_turn = n >= 2 and turn_num == n and active_seat == ordered[-1]
+    is_first_multiplayer_t1 = n >= 3 and turn_num == 1 and active_seat == ordered[0]
+    return (3 if is_last_first_turn else 2, 0 if is_first_multiplayer_t1 else 1)
+
+
+def deal_opening_hand(game: Game, piles: dict) -> None:
+    if game != "riftbound":
+        return
+    deck = piles.get("deck") or []
+    hand = piles.setdefault("hand", [])
+    for _ in range(min(4, len(deck))):
+        _move_card(deck, hand, deck[0])
 
 
 def seat_for(state: dict, user_id: str) -> dict:
@@ -214,7 +239,14 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
     if state.get("playmat") is not None:
         out["playmat"] = state["playmat"]
     if state["status"] == "started":
-        out["turn"] = state.get("turn") or initial_turn(state["game"], state["seats"])
+        turn = dict(state.get("turn") or initial_turn(state["game"], state["seats"]))
+        turn.setdefault("started", False)
+        turn.setdefault("channeled", 0)
+        turn.setdefault("drawn", 0)
+        exp_ch, exp_dr = _turn_quotas(state, turn["active_seat"])
+        turn["expected_channels"] = exp_ch
+        turn["expected_draws"] = exp_dr
+        out["turn"] = turn
         out["stack"] = state.get("stack", [])
         out["battlefields"] = [
             {
@@ -251,6 +283,7 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
             view.update(life=seat["life"], counters=seat["counters"], zones={})
             if state["game"] == "riftbound":
                 view["rune_pool"] = seat.get("rune_pool") or {"energy": 0, "power": {}}
+                view["mulligan_done"] = seat.get("mulligan_done", True)
             for zone, pile in seat["zones"].items():
                 zone_view: dict = {"count": len(pile)}
                 if not _shuffled_zone(zone, state["game"]):
@@ -337,6 +370,7 @@ class Input(BaseModel):
 class Draw(Input):
     type: Literal["draw"]
     count: int = Field(default=1, ge=1, le=MAX_CARDS)
+    effect: bool = False
 
 
 class Move(Input):
@@ -347,6 +381,7 @@ class Move(Input):
     position: Literal["top", "bottom"] = "bottom"
     row: Literal["front", "back"] | None = None
     face_down: bool | None = None
+    effect: bool = False
 
 
 class Flip(Input):
@@ -390,7 +425,8 @@ class Reveal(Input):
 
 class Mulligan(Input):
     type: Literal["mulligan"]
-    count: int = Field(ge=0, le=MAX_CARDS)
+    count: int | None = Field(default=None, ge=0, le=MAX_CARDS)
+    card_ids: list[str] | None = Field(default=None, max_length=MAX_CARDS)
 
 
 class SetPlaymat(Input):
@@ -660,10 +696,21 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         return card
 
     kind = action["type"]
-    guided = state.get("rules_mode") == "guided" and len(state["seats"]) > 1
+    guided = state.get("rules_mode") == "guided"
+    mulligan_pending = game == "riftbound" and any(not s.get("mulligan_done", True) for s in state["seats"])
+    if guided and mulligan_pending:
+        if kind in ("draw", "auto_start_turn", "pass_turn", "set_phase", "push_stack"):
+            raise HTTPException(409, "Guided mode: finish opening mulligan (Keep or Mulligan up to 2) before starting Turn 1.")
+        if kind == "move" and action["from_zone"] in ("hand", "rune_deck", "deck"):
+            raise HTTPException(409, "Guided mode: finish opening mulligan (Keep or Mulligan up to 2) before starting Turn 1.")
+
     if guided and turn.get("active_seat") != seat["seat"]:
         if kind in ("pass_turn", "set_phase", "auto_start_turn"):
             raise HTTPException(409, "Guided mode: only the active player can advance the turn.")
+        if kind == "draw" and not action.get("effect"):
+            raise HTTPException(409, "Guided mode: draw on your own turn (use Effect draw for card abilities).")
+        if kind == "move" and action["from_zone"] == "rune_deck" and action["to_zone"] == "runes" and not action.get("effect"):
+            raise HTTPException(409, "Guided mode: channel runes on your own turn (use Effect channel for card abilities).")
         if kind == "move" and action["from_zone"] == "hand" and (
             action["to_zone"] in ("board", "battlefield") or _is_bf_zone(action["to_zone"])
         ) and not turn.get("showdown") and not stack:
@@ -682,11 +729,32 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
     elif kind == "draw":
         if action["count"] > len(piles[deck_zone]):
             raise HTTPException(422, "Not enough cards to draw.")
+        if not action.get("effect"):
+            _, expected_draws = _turn_quotas(state, turn["active_seat"])
+            drawn_so_far = turn.get("drawn", 0)
+            if guided:
+                remaining = max(0, expected_draws - drawn_so_far)
+                if action["count"] > remaining:
+                    if expected_draws == 0:
+                        raise HTTPException(409, "Guided mode: first player skips drawing on Turn 1 in 3–4 player games (use Effect draw for card abilities).")
+                    raise HTTPException(409, "Guided mode: you already drew for this turn (use Effect draw for card abilities).")
+            if turn.get("active_seat") == seat["seat"]:
+                turn["drawn"] = drawn_so_far + action["count"]
         for _ in range(action["count"]):
             _move_card(piles[deck_zone], piles["hand"], piles[deck_zone][0])
     elif kind == "move":
         zone = action["from_zone"]
         to_zone = action["to_zone"]
+        is_normal_channel = (
+            game == "riftbound" and zone == "rune_deck" and to_zone == "runes" and not action.get("effect")
+        )
+        if is_normal_channel:
+            expected_channels, _ = _turn_quotas(state, turn["active_seat"])
+            channeled_so_far = turn.get("channeled", 0)
+            if guided and channeled_so_far >= expected_channels:
+                raise HTTPException(409, f"Guided mode: you already channeled {expected_channels} runes this turn (use Effect channel for card abilities).")
+            if turn.get("active_seat") == seat["seat"]:
+                turn["channeled"] = channeled_so_far + 1
         source, dest = pile(zone), pile(to_zone)
         if action["card_id"] is None:
             if _is_bf_zone(zone) or not _shuffled_zone(zone, game) or not source:
@@ -732,12 +800,18 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         else:
             raise HTTPException(422, "At most 32 counters are supported.")
     elif kind == "pass_turn":
+        if game == "riftbound":
+            prev_seat = _seat_by_number(state, turn["active_seat"])
+            prev_seat["rune_pool"] = {"energy": 0, "power": {}}
         nxt = _next_seat(state, turn["active_seat"])
         turn["active_seat"] = nxt
         turn["number"] = turn.get("number", 1) + 1
         turn["phase"] = "beginning" if game == "magic" else "awaken"
         turn["priority_seat"] = nxt
         turn["showdown"] = False
+        turn["started"] = False
+        turn["channeled"] = 0
+        turn["drawn"] = 0
     elif kind == "set_phase":
         valid = MAGIC_PHASES if game == "magic" else RIFTBOUND_PHASES
         if action["phase"] not in valid:
@@ -906,6 +980,8 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
             for r in to_recycle:
                 _move_card(runes_pile, piles["rune_deck"], r, "bottom")
     elif kind == "auto_start_turn":
+        if guided and turn.get("started"):
+            raise HTTPException(409, "Guided mode: you already started this turn.")
         if game == "riftbound":
             for z in ("board", "runes", "legend", "champion"):
                 for c in piles.get(z, []):
@@ -919,16 +995,28 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
                         c["tapped"] = False
             if held:
                 seat["life"] = seat.get("life", 0) + held
-            for _ in range(min(2, len(piles.get("rune_deck", [])))):
+            expected_channels, expected_draws = _turn_quotas(state, seat["seat"])
+            to_channel = max(0, expected_channels - turn.get("channeled", 0))
+            actual_channel = min(to_channel, len(piles.get("rune_deck", [])))
+            for _ in range(actual_channel):
                 _move_card(piles["rune_deck"], piles["runes"], piles["rune_deck"][0])
-            if piles.get("deck"):
+            turn["channeled"] = max(turn.get("channeled", 0) + actual_channel, expected_channels)
+            to_draw = max(0, expected_draws - turn.get("drawn", 0))
+            actual_draw = min(to_draw, len(piles.get("deck", [])))
+            for _ in range(actual_draw):
                 _move_card(piles["deck"], piles["hand"], piles["deck"][0])
+            turn["drawn"] = max(turn.get("drawn", 0) + actual_draw, expected_draws)
+            turn["started"] = True
             turn["phase"] = "main"
         else:
             for c in piles.get("battlefield", []):
                 c["tapped"] = False
-            if piles.get("library"):
+            to_draw = max(0, 1 - turn.get("drawn", 0))
+            actual_draw = min(to_draw, len(piles.get("library", [])))
+            for _ in range(actual_draw):
                 _move_card(piles["library"], piles["hand"], piles["library"][0])
+            turn["drawn"] = max(turn.get("drawn", 0) + actual_draw, 1)
+            turn["started"] = True
             turn["phase"] = "main1"
     elif kind == "conquer_battlefield":
         if game != "riftbound":
@@ -944,16 +1032,46 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
             raise HTTPException(422, "Only a deck or rune deck can be shuffled.")
         shuffled = pile(zone)
         if kind == "mulligan":
-            if action["count"] > len(shuffled) + len(piles["hand"]):
+            if guided and game == "riftbound" and seat.get("mulligan_done"):
+                raise HTTPException(409, "Guided mode: you already kept or mulliganed your opening hand.")
+            card_ids = action.get("card_ids")
+            if card_ids is not None:
+                unique_ids = list(dict.fromkeys(card_ids))
+                if game == "riftbound" and len(unique_ids) > 2:
+                    raise HTTPException(422, "Riftbound mulligan allows recycling at most 2 cards.")
+                chosen = [_card_in(piles["hand"], cid) for cid in unique_ids]
+                for card in chosen:
+                    piles["hand"].remove(card)
+                for _ in range(min(len(chosen), len(shuffled))):
+                    _move_card(shuffled, piles["hand"], shuffled[0])
+                ordered_chosen = chosen
+                if order is not None and len(chosen) > 1:
+                    by_id = {card["instance_id"]: card for card in chosen}
+                    ordered_chosen = [by_id[cid] for cid in order if cid in by_id]
+                for card in ordered_chosen:
+                    card.update(tapped=False, counters={}, revealed=False)
+                    card.pop("row", None)
+                    card.pop("face_down", None)
+                    shuffled.append(card)
+                seat["mulligan_done"] = True
+                return
+            count = action.get("count")
+            if count is None:
+                raise HTTPException(422, "Supply card_ids or count for mulligan.")
+            if count > len(shuffled) + len(piles["hand"]):
                 raise HTTPException(422, "Not enough cards for that mulligan.")
             for card in list(piles["hand"]):
                 _move_card(piles["hand"], shuffled, card)
+            assert order is not None
+            by_id = {card["instance_id"]: card for card in shuffled}
+            shuffled[:] = [by_id[instance_id] for instance_id in order]
+            for _ in range(count):
+                _move_card(shuffled, piles["hand"], shuffled[0])
+            seat["mulligan_done"] = True
+            return
         assert order is not None
         by_id = {card["instance_id"]: card for card in shuffled}
         shuffled[:] = [by_id[instance_id] for instance_id in order]
-        if kind == "mulligan":
-            for _ in range(action["count"]):
-                _move_card(shuffled, piles["hand"], shuffled[0])
 
 
 def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> dict:
@@ -974,14 +1092,22 @@ def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> d
     if state["status"] != "started":
         raise HTTPException(409, "Start the table before playing.")
     order = None
-    if action["type"] in ("shuffle", "mulligan"):
+    if action["type"] == "shuffle":
         zone = action.get("zone", library(state["game"]))
         if zone not in seat["zones"] or not _shuffled_zone(zone, state["game"]):
             raise HTTPException(422, "Only a deck or rune deck can be shuffled.")
         order = [card["instance_id"] for card in seat["zones"][zone]]
-        if action["type"] == "mulligan":
-            order.extend(card["instance_id"] for card in seat["zones"]["hand"])
         RNG.shuffle(order)
+    elif action["type"] == "mulligan":
+        card_ids = action.get("card_ids")
+        if card_ids is not None:
+            order = list(dict.fromkeys(card_ids))
+            RNG.shuffle(order)
+        else:
+            zone = library(state["game"])
+            order = [card["instance_id"] for card in seat["zones"][zone]]
+            order.extend(card["instance_id"] for card in seat["zones"]["hand"])
+            RNG.shuffle(order)
     if action["type"] == "push_stack":
         action = {**action, "stack_id": secrets.token_hex(8)}
     if action["type"] == "spawn_token":
