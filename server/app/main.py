@@ -175,6 +175,22 @@ CREATE TABLE IF NOT EXISTS activity (
     message TEXT NOT NULL,
     workspace_id TEXT REFERENCES workspaces(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS matches (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    game TEXT NOT NULL DEFAULT 'riftbound',
+    format TEXT NOT NULL DEFAULT 'standard',
+    target_score INTEGER NOT NULL DEFAULT 8,
+    duration_seconds INTEGER NOT NULL DEFAULT 0,
+    first_player_seat INTEGER,
+    winner_seat INTEGER,
+    winner_name TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    players TEXT NOT NULL DEFAULT '[]',
+    played_at TEXT NOT NULL,
+    created_by TEXT REFERENCES users(id)
+);
+CREATE INDEX IF NOT EXISTS matches_workspace ON matches(workspace_id, played_at DESC);
 """
 
 
@@ -2284,7 +2300,7 @@ def _coach_collection(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, q
             where.append(f"{cost} <= ?")
             args.append(maximum)
     rows = conn.execute(
-        "SELECT c.id AS card_id, c.name, c.type, c.supertype, c.domains, c.energy, c.power, c.might, c.tags, c.text, c.extra "
+        "SELECT c.id AS card_id, c.name, c.clean_name, c.type, c.supertype, c.domains, c.energy, c.power, c.might, c.tags, c.text, c.extra "
         "FROM cards c WHERE " + " AND ".join(where) + " ORDER BY c.clean_name, c.id LIMIT 21 OFFSET ?",
         (*args, query.offset),
     ).fetchall()
@@ -2293,9 +2309,13 @@ def _coach_collection(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, q
     owner_join = ("LEFT JOIN workspace_members m ON m.workspace_id = k.workspace_id AND m.user_id = k.owner_id "
                   "LEFT JOIN users u ON u.id = m.user_id " if household else "")
     owner_group = ", u.id" if household else ""
+    page = rows[:20]
+    price_map = _coach_prices(conn, [r["card_id"] for r in page])
+    friends_map = _friends_have(conn, caller.workspace_id, deck.game, {r["clean_name"] for r in page})
     cards = []
-    for row in rows[:20]:
+    for row in page:
         card = dict(row)
+        clean_name = card.pop("clean_name")
         extra = json.loads(card.pop("extra") or "{}")
         card["domains"] = json.loads(row["domains"])
         card["tags"] = json.loads(row["tags"])
@@ -2317,8 +2337,91 @@ def _coach_collection(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, q
         )]
         card["owned_qty"] = sum(stack["qty"] for stack in card["locations"])
         card["binder_qty"] = sum(stack["qty"] for stack in card["locations"] if stack["deck"] is None)
+        card["prices_usd"] = price_map.get(row["card_id"], {})
+        card["friends_have"] = [f.model_dump() for f in friends_map.get(clean_name, [])]
         cards.append(card)
     return {"cards": cards, "next_offset": query.offset + 20 if len(rows) > 20 else None}
+
+
+def _coach_prices(conn: sqlite3.Connection, card_ids: list[str]) -> dict[str, dict[str, dict[str, float]]]:
+    if not card_ids:
+        return {}
+    marks = ",".join("?" * len(card_ids))
+    out: dict[str, dict[str, dict[str, float]]] = defaultdict(dict)
+    for r in conn.execute(
+        f"SELECT card_id, finish, market, low FROM prices WHERE card_id IN ({marks})",
+        card_ids,
+    ):
+        entry: dict[str, float] = {}
+        if r["market"] is not None:
+            entry["market"] = round(float(r["market"]), 2)
+        if r["low"] is not None:
+            entry["low"] = round(float(r["low"]), 2)
+        if entry:
+            out[r["card_id"]][r["finish"]] = entry
+    return out
+
+
+def _coach_trade_market(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, query: ai.TradeMarketLookup) -> dict:
+    results = []
+    for raw_name in query.card_names[:10]:
+        q = raw_name.strip()
+        if not q:
+            continue
+        key = catalog.search_key(q)
+        rows = conn.execute(
+            "SELECT c.id, c.clean_name, c.name, c.set_code, c.variant, c.finishes, c.type, c.domains "
+            "FROM cards c WHERE c.game = ? AND c.type != '' "
+            "AND (instr(lower(c.clean_name), lower(?)) > 0 OR (? != '' AND instr(c.search_name, ?) > 0)) "
+            "ORDER BY (lower(c.clean_name) != lower(?)), (c.variant != ''), c.set_code, c.num, c.id LIMIT 12",
+            (deck.game, q, key, key, q),
+        ).fetchall()
+        if not rows:
+            results.append({"query": q, "matches": []})
+            continue
+        card_ids = [r["id"] for r in rows]
+        clean_names = {r["clean_name"] for r in rows}
+        price_map = _coach_prices(conn, card_ids)
+        friends_map = _friends_have(conn, caller.workspace_id, deck.game, clean_names)
+        marks = ",".join("?" * len(card_ids))
+        copies_by_card: dict[str, list[dict]] = defaultdict(list)
+        for k in conn.execute(
+            f"SELECT k.card_id, k.finish, SUM(k.qty) AS qty, d.name AS deck, d.status AS deck_status, "
+            "u.display_name AS owner FROM copies k "
+            "LEFT JOIN decks d ON d.id = k.deck_id AND d.workspace_id = k.workspace_id "
+            "LEFT JOIN users u ON u.id = k.owner_id "
+            f"WHERE k.workspace_id = ? AND k.card_id IN ({marks}) "
+            "GROUP BY k.card_id, k.finish, d.id, u.id ORDER BY k.finish, d.name",
+            (caller.workspace_id, *card_ids),
+        ):
+            copies_by_card[k["card_id"]].append({
+                "finish": k["finish"],
+                "qty": k["qty"],
+                "deck": k["deck"],
+                "deck_status": k["deck_status"],
+                "owner": k["owner"],
+                "shared_binder_stock": k["deck"] is None,
+            })
+        grouped: dict[str, dict] = {}
+        for r in rows:
+            cname = r["clean_name"]
+            entry = grouped.setdefault(cname, {
+                "name": cname,
+                "type": r["type"],
+                "domains": json.loads(r["domains"] or "[]"),
+                "friends_have": [f.model_dump() for f in friends_map.get(cname, [])],
+                "printings": [],
+            })
+            entry["printings"].append({
+                "card_id": r["id"],
+                "set_code": r["set_code"],
+                "variant": r["variant"] or "base",
+                "finishes": json.loads(r["finishes"] or "[]"),
+                "prices_usd": price_map.get(r["id"], {}),
+                "owned_copies": copies_by_card.get(r["id"], []),
+            })
+        results.append({"query": q, "matches": list(grouped.values())})
+    return {"results": results}
 
 
 def _coach_catalog(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, query: ai.CatalogSearch) -> dict:
@@ -2372,8 +2475,11 @@ def _coach_catalog(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, quer
             (caller.workspace_id, deck.game, *names),
         ):
             owned[r["clean_name"]] = r["qty"]
+    page = rows[:20]
+    price_map = _coach_prices(conn, [r["card_id"] for r in page])
+    friends_map = _friends_have(conn, caller.workspace_id, deck.game, set(names))
     cards = []
-    for row in rows[:20]:
+    for row in page:
         extra = json.loads(row["extra"] or "{}")
         card = {
             "card_id": row["card_id"],
@@ -2387,6 +2493,8 @@ def _coach_catalog(conn: sqlite3.Connection, caller: Caller, deck: DeckOut, quer
             "tags": json.loads(row["tags"]),
             "text": (row["text"] if deck.game == "magic" else ai.plain(row["text"]))[:1200],
             "owned_qty": owned.get(row["name"], 0),
+            "prices_usd": price_map.get(row["card_id"], {}),
+            "friends_have": [f.model_dump() for f in friends_map.get(row["name"], [])],
         }
         if deck.game == "magic":
             if extra.get("mana_cost"):
@@ -2422,9 +2530,13 @@ async def coach(deck_id: str, body: CoachIn, c: Caller = Depends(caller)) -> Coa
         with db() as conn:
             return _coach_catalog(conn, c, deck, query)
 
+    def lookup_trade_market(query: ai.TradeMarketLookup) -> dict:
+        with db() as conn:
+            return _coach_trade_market(conn, c, deck, query)
+
     response = await ai.coach(c.user_id, {**deck.model_dump(), "workspace_kind": c.workspace_kind},
                               suggestions_payload, holders, body.history, body.message,
-                              search_collection, search_catalog)
+                              search_collection, search_catalog, lookup_trade_market)
     proposals = []
     if response.changes:
         lines = _coach_lines(deck)
@@ -2710,6 +2822,140 @@ def clone_community_deck(deck_id: str, c: Caller = Depends(caller)) -> DeckOut:
 
 
 app.include_router(table_routes.router(db, caller, _load_table_deck))
+
+
+# --- tabletop match history ----------------------------------------------------------------------
+
+
+class MatchPlayer(BaseModel):
+    seat: int = Field(ge=0, le=7)
+    name: str = Field(min_length=1, max_length=60)
+    user_id: str | None = None
+    deck_id: str | None = None
+    deck_name: str | None = None
+    legend_card_id: str | None = None
+    legend_name: str | None = None
+    legend_img_url: str | None = None
+    domains: list[str] = Field(default_factory=list)
+    score: int = 0
+    secondary_score: int = 0
+    is_winner: bool = False
+
+
+class MatchIn(BaseModel):
+    game: Game = "riftbound"
+    format: str = Field(default="standard", max_length=40)
+    target_score: int = Field(default=8, ge=1, le=999)
+    duration_seconds: int = Field(default=0, ge=0, le=86400)
+    first_player_seat: int | None = Field(default=None, ge=0, le=7)
+    winner_seat: int | None = Field(default=None, ge=0, le=7)
+    notes: str = Field(default="", max_length=500)
+    players: list[MatchPlayer] = Field(min_length=2, max_length=6)
+
+
+class MatchOut(BaseModel):
+    id: str
+    game: Game
+    format: str
+    target_score: int
+    duration_seconds: int
+    first_player_seat: int | None
+    winner_seat: int | None
+    winner_name: str
+    notes: str
+    players: list[MatchPlayer]
+    played_at: str
+
+
+def _match_out(r: sqlite3.Row) -> MatchOut:
+    raw_players = json.loads(r["players"] or "[]")
+    return MatchOut(
+        id=r["id"],
+        game=r["game"],
+        format=r["format"],
+        target_score=r["target_score"],
+        duration_seconds=r["duration_seconds"],
+        first_player_seat=r["first_player_seat"],
+        winner_seat=r["winner_seat"],
+        winner_name=r["winner_name"],
+        notes=r["notes"],
+        players=[MatchPlayer(**p) for p in raw_players],
+        played_at=r["played_at"],
+    )
+
+
+def _format_duration(seconds: int) -> str:
+    mins, secs = divmod(max(0, seconds), 60)
+    hours, mins = divmod(mins, 60)
+    return f"{hours}:{mins:02d}:{secs:02d}" if hours else f"{mins:02d}:{secs:02d}"
+
+
+def _require_matches_enabled() -> None:
+    if not features.tabletop_enabled():
+        raise HTTPException(404, "Tabletop mode is disabled on this server.")
+
+
+@app.get("/api/matches", response_model=list[MatchOut])
+def list_matches(game: Game | None = None, limit: int = 50, c: Caller = Depends(caller)) -> list[MatchOut]:
+    _require_matches_enabled()
+    where = ["workspace_id = ?"]
+    args: list = [c.workspace_id]
+    if game:
+        where.append("game = ?")
+        args.append(game)
+    args.append(min(max(limit, 1), 200))
+    with db() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM matches WHERE {' AND '.join(where)} ORDER BY played_at DESC, rowid DESC LIMIT ?",
+            args,
+        ).fetchall()
+    return [_match_out(r) for r in rows]
+
+
+@app.post("/api/matches", response_model=MatchOut, status_code=201)
+def create_match(body: MatchIn, c: Caller = Depends(caller)) -> MatchOut:
+    _require_matches_enabled()
+    players = [p.model_copy(update={"name": p.name.strip()}) for p in body.players]
+    if any(not p.name for p in players):
+        raise HTTPException(422, "Every player needs a name.")
+    winner_seat = body.winner_seat
+    if winner_seat is None:
+        flagged = next((p.seat for p in players if p.is_winner), None)
+        winner_seat = flagged
+    winner = next((p for p in players if p.seat == winner_seat), None) if winner_seat is not None else None
+    if winner is not None:
+        players = [p.model_copy(update={"is_winner": p.seat == winner.seat}) for p in players]
+    winner_name = winner.name if winner else ""
+    match_id = uuid.uuid4().hex
+    played_at = now_iso()
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO matches (id, workspace_id, game, format, target_score, duration_seconds, "
+            "first_player_seat, winner_seat, winner_name, notes, players, played_at, created_by) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                match_id, c.workspace_id, body.game, body.format.strip() or "standard",
+                body.target_score, body.duration_seconds, body.first_player_seat,
+                winner.seat if winner else None, winner_name, body.notes.strip(),
+                json.dumps([p.model_dump() for p in players]), played_at, c.user_id,
+            ),
+        )
+        label = "Riftbound" if body.game == "riftbound" else "Magic"
+        dur = f" · {_format_duration(body.duration_seconds)}" if body.duration_seconds > 0 else ""
+        outcome = f" — {winner_name} won" if winner_name else ""
+        _log(conn, c, f"Logged {label} tabletop session ({len(players)}P{dur}){outcome}")
+        row = conn.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
+    return _match_out(row)
+
+
+@app.delete("/api/matches/{match_id}", status_code=204, response_class=Response)
+def delete_match(match_id: str, c: Caller = Depends(caller)) -> Response:
+    _require_matches_enabled()
+    with db() as conn:
+        cur = conn.execute("DELETE FROM matches WHERE id = ? AND workspace_id = ?", (match_id, c.workspace_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Match not found.")
+    return Response(status_code=204)
 
 
 # --- web app -------------------------------------------------------------------------------------

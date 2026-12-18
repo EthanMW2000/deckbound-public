@@ -50,10 +50,11 @@ final class UtilityRedesignTests: XCTestCase {
 
     func testUtilityNavigationCoversAllFourTabs() {
         let app = launch("-utility-grid")
-        XCTAssertEqual(app.tabBars.buttons.count, 4)
+        XCTAssertEqual(app.tabBars.buttons.count, 5)
         XCTAssertTrue(app.tabBars.buttons["Collection"].exists)
         XCTAssertTrue(app.tabBars.buttons["Cards"].exists)
         XCTAssertTrue(app.tabBars.buttons["Decks"].exists)
+        XCTAssertTrue(app.tabBars.buttons["Tracker"].exists)
         XCTAssertTrue(app.tabBars.buttons["Household"].exists)
 
         // Card detail screen

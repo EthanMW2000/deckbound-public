@@ -28,13 +28,18 @@ the deck lacks, and definitions of the keywords involved. Ground every suggestio
 - Prefer swaps using cards in their collection. {holder_guidance} Mark cards not in the collection as "to buy".
 - The ranked picks are not the whole collection. Use search_collection for ownership questions and to find
   alternatives outside the picks (including cards currently in another deck in the workspace). Check the results
-  before saying a card is not owned. Binder copies are free; use the deck locations to distinguish copies already
-  in this deck from copies held elsewhere. In shared collections use the owner in each location to answer who owns
-  which copies; a null owner is unassigned.
+  before saying a card is not owned. Binder copies (deck: null) are free to use; in a shared household collection,
+  unassigned binder copies (owner: null) are shared household stock that the user can freely use, trade, or sell —
+  only copies actively sleeved in another person's Owned deck belong to that deck's owner.
 - Use search_catalog to search the full Riftbound card catalog (owned or unowned) by name, rules text, workspace
   deck name, type, domain, tag, or cost. Use it whenever you need to see what cards exist in Riftbound, find
   answers or synergies outside the ranked picks, or check the exact text and stats of any card or opponent matchup
   before answering rather than guessing or saying you can't see it.
+- You can see live market prices (normal, foil, etched, and alt-art variants) and friends' spare binder copies.
+  Whenever the user asks about buying, selling, or trading cards — or comparing card values — call
+  lookup_trade_market with the card names involved (or check prices/friends_have in search results) to compare exact
+  prices by finish/variant, flag if any friends have spare copies available to trade instead of buying online, and
+  give concrete buy/sell/trade advice. Never say you can't see prices without checking lookup_trade_market first.
 - Use the computed stats and warnings (curve, interaction, rune split) rather than recounting the list yourself.
 - Tournament play rates show what strong players run with this Legend; mention them, but fun and the cards they own
   matter too.
@@ -53,13 +58,18 @@ You get their {format} deck list and can search both their collection and the fu
 - Prefer upgrades and swaps using cards in their collection when possible. {holder_guidance} Mark cards not in the
   collection as "to buy".
 - Use search_collection for ownership questions and to find owned Magic cards in their workspace (including cards in
-  other decks). Check the results before saying a card is not owned. Binder copies are free; use the deck locations
-  to distinguish copies already in this deck from copies held elsewhere. In shared collections use the owner in each
-  location to answer who owns which copies; a null owner is unassigned.
+  other decks). Check the results before saying a card is not owned. Binder copies (deck: null) are free to use; in a
+  shared household collection, unassigned binder copies (owner: null) are shared household stock that the user can
+  freely use, trade, or sell — only copies actively sleeved in another person's Owned deck belong to that deck's owner.
 - Use search_catalog to search the full Magic card catalog (owned or unowned) by name, oracle text, workspace deck
   name, type, color identity (domain: White, Blue, Black, Red, Green), keyword (tag), or mana value (max_energy).
   Use it to look up any card's exact oracle text and stats, find synergies, ramp, removal, or answers across all of
   Magic, or understand opponent cards and matchups before answering instead of guessing.
+- You can see live market prices (normal, foil, etched, and printings) and friends' spare binder copies. Whenever the
+  user asks about buying, selling, or trading cards — or comparing card values — call lookup_trade_market with the
+  card names involved to compare exact prices by finish/printing, check whether any friends have spare copies to
+  trade before buying online, and give concrete buy/sell/trade advice. Never say you can't see prices without
+  checking lookup_trade_market first.
 - Talk about mana curve, color identity (for Commander), ramp, card draw, removal/interaction, and win conditions.
   Never invent card text or rules; if you don't know something, look it up or say so.
 Be concise and concrete: short paragraphs or bullets, card names in bold.
@@ -150,8 +160,21 @@ class CatalogSearch(BaseModel):
 
 CATALOG_TOOL = {
     "name": "search_catalog",
-    "description": "Search the full card catalog for this game (owned or unowned) by partial name, rules text, or workspace deck name, type, domain (color identity in Magic), tag (keyword in Magic), and maximum energy (mana value in Magic) or power cost. Returns stats, rules text, and owned_qty; use next_offset to continue.",
+    "description": "Search the full card catalog for this game (owned or unowned) by partial name, rules text, or workspace deck name, type, domain (color identity in Magic), tag (keyword in Magic), and maximum energy (mana value in Magic) or power cost. Returns stats, rules text, prices, friends_have, and owned_qty; use next_offset to continue.",
     "input_schema": CatalogSearch.model_json_schema(),
+}
+
+
+class TradeMarketLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    card_names: list[str] = Field(min_length=1, max_length=10)
+
+
+TRADE_MARKET_TOOL = {
+    "name": "lookup_trade_market",
+    "description": "Look up live market prices (normal, foil, etched, and alt-art variants), your workspace's owned binder/deck copies, and friends' spare binder copies available to trade for up to 10 card names. Use this for any buy, sell, trade, or price comparison question.",
+    "input_schema": TradeMarketLookup.model_json_schema(),
 }
 
 
@@ -255,7 +278,8 @@ def _suggestions_text(s: dict, holders: dict[str, str]) -> str:
 
 async def coach(user_id: str, deck: dict, suggestions: dict | None, holders: dict[str, str], history: list[Turn],
                 message: str, search_collection: Callable[[CollectionSearch], dict],
-                search_catalog: Callable[[CatalogSearch], dict] | None = None) -> CoachResult:
+                search_catalog: Callable[[CatalogSearch], dict] | None = None,
+                lookup_trade_market: Callable[[TradeMarketLookup], dict] | None = None) -> CoachResult:
     key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not key:
         raise HTTPException(503, "The deck coach isn't set up (no ANTHROPIC_API_KEY on the server).")
@@ -281,12 +305,17 @@ async def coach(user_id: str, deck: dict, suggestions: dict | None, holders: dic
     else:
         system = SYSTEM.format(audience=audience, holder_guidance=holder_guidance) + PRIMER
     body = {"model": COACH_MODEL, "max_tokens": 16000, "system": system, "messages": messages}
-    lookup_tools = [COLLECTION_TOOL] + ([CATALOG_TOOL] if search_catalog is not None else [])
+    lookup_tools = (
+        [COLLECTION_TOOL]
+        + ([CATALOG_TOOL] if search_catalog is not None else [])
+        + ([TRADE_MARKET_TOOL] if lookup_trade_market is not None else [])
+    )
     lookup_names = {tool["name"] for tool in lookup_tools}
+    tools = [PROPOSAL_TOOL, *lookup_tools]
+    max_attempts = 5
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120, connect=10)) as client:
-            for attempt in range(4):
-                tools = [PROPOSAL_TOOL, *lookup_tools] if attempt < 3 else [PROPOSAL_TOOL]
+            for attempt in range(max_attempts):
                 r = await client.post(ANTHROPIC_URL, json={**body, "tools": tools},
                                       headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
                 if r.status_code != 200:
@@ -294,7 +323,7 @@ async def coach(user_id: str, deck: dict, suggestions: dict | None, holders: dic
                 data = r.json()
                 blocks = data.get("content", [])
                 calls = [block for block in blocks if block.get("type") == "tool_use"]
-                if not any(block.get("name") in lookup_names for block in calls) or attempt == 3:
+                if not any(block.get("name") in lookup_names for block in calls) or attempt == max_attempts - 1:
                     break
                 results = []
                 for index, call in enumerate(calls):
@@ -306,13 +335,20 @@ async def coach(user_id: str, deck: dict, suggestions: dict | None, holders: dic
                             result = search_collection(CollectionSearch.model_validate(call.get("input")))
                         except ValidationError:
                             result = {"error": "Invalid collection filters."}
-                    elif search_catalog is not None:
+                    elif name == CATALOG_TOOL["name"] and search_catalog is not None:
                         try:
                             result = search_catalog(CatalogSearch.model_validate(call.get("input")))
                         except ValidationError:
                             result = {"error": "Invalid catalog filters."}
+                    elif name == TRADE_MARKET_TOOL["name"] and lookup_trade_market is not None:
+                        try:
+                            result = lookup_trade_market(TradeMarketLookup.model_validate(call.get("input")))
+                        except ValidationError:
+                            result = {"error": "Provide 1 to 10 card names."}
                     else:
-                        result = {"error": "Catalog search is unavailable."}
+                        result = {"error": "Tool is unavailable."}
+                    if attempt == max_attempts - 2 and isinstance(result, dict):
+                        result = {**result, "note": "Final lookup round complete; answer the user now without further lookups."}
                     results.append({"type": "tool_result", "tool_use_id": call["id"], "content": json.dumps(result)})
                 messages.extend([{"role": "assistant", "content": blocks}, {"role": "user", "content": results}])
     except httpx.HTTPError as e:

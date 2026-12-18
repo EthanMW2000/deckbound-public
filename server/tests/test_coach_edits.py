@@ -81,7 +81,7 @@ def test_personal_coach_collection_omits_owner_names(client, alice, monkeypatch)
     assert client.post("/api/copies", headers=headers, json={"card_id": "ogn-002"}).status_code == 201
     deck_id = client.post("/api/decks", headers=headers, json={"name": "Personal deck"}).json()["id"]
 
-    async def coach(user_id, deck, suggestions, holders, history, message, search_collection, search_catalog):
+    async def coach(user_id, deck, suggestions, holders, history, message, search_collection, search_catalog, lookup_trade_market=None):
         card, = search_collection(ai.CollectionSearch(name="jinx"))["cards"]
         location, = card["locations"]
         assert location == {"qty": 1, "finish": "normal", "deck": None, "deck_status": None, "in_this_deck": 0}
@@ -366,3 +366,83 @@ def test_coach_collection_deck_search_includes_owned_alternate_printings(client,
         found = main._coach_collection(conn, caller, deck, ai.CollectionSearch(deck="Alt Printing"))
     assert [c["card_id"] for c in found["cards"]] == ["mtg-ring-2"]
     assert found["cards"][0]["binder_qty"] == 1
+
+
+def test_coach_trade_market_prices_friends_and_shared_binder(client, alice):
+    from app import ai, main
+
+    headers = alice[0]
+    # Alice owns an unassigned foil copy of ogn-001 ($4.00 foil in conftest PRICES) in the household binder.
+    assert client.post("/api/copies", headers=headers, json={"card_id": "ogn-001", "finish": "foil", "qty": 1}).status_code == 201
+    # A friend in another workspace has 2 spare binder copies of ogn-002 ($1.50 normal / $5.00 foil).
+    inv = client.post("/api/admin/invites", headers=headers, json={}).json()
+    friend_r = client.post("/api/auth/signup", json={
+        "username": "charlie", "display_name": "Charlie", "password": "password1", "signup_code": inv["code"],
+    })
+    assert friend_r.status_code == 201, friend_r.text
+    friend_headers = {"Authorization": "Bearer " + friend_r.json()["token"]}
+    assert client.post("/api/copies", headers=friend_headers, json={"card_id": "ogn-002", "qty": 2}).status_code == 201
+
+    deck_id = client.post("/api/decks", headers=headers, json={
+        "game": "riftbound", "name": "Trade Check", "status": "idea",
+    }).json()["id"]
+
+    with main.db() as conn:
+        ws = conn.execute("SELECT id, kind FROM workspaces ORDER BY rowid LIMIT 1").fetchone()
+        caller = main.Caller(user_id=alice[1], username="alice", display_name="Alice", is_admin=True,
+                             workspace_id=ws["id"], workspace_kind=ws["kind"], workspace_name="Household",
+                             workspace_member_count=1, secondary_household=False, role="owner", ai_coach_enabled=True)
+        deck = main.load_deck(conn, ws["id"], deck_id)
+        trade = main._coach_trade_market(
+            conn, caller, deck, ai.TradeMarketLookup(card_names=["Jinx, Loose Cannon", "Jinx, Rebel"])
+        )
+        col = main._coach_collection(conn, caller, deck, ai.CollectionSearch(name="Loose Cannon"))
+        cat = main._coach_catalog(conn, caller, deck, ai.CatalogSearch(name="Jinx, Rebel"))
+
+    by_query = {r["query"]: r["matches"][0] for r in trade["results"]}
+    loose = by_query["Jinx, Loose Cannon"]
+    assert loose["printings"][0]["prices_usd"]["foil"]["market"] == 4.0
+    assert loose["printings"][0]["owned_copies"][0]["shared_binder_stock"] is True
+    assert loose["printings"][0]["owned_copies"][0]["finish"] == "foil"
+
+    rebel = by_query["Jinx, Rebel"]
+    assert rebel["printings"][0]["prices_usd"]["normal"]["market"] == 1.5
+    assert rebel["printings"][0]["prices_usd"]["foil"]["market"] == 5.0
+    assert rebel["friends_have"] == [{"name": "Charlie", "qty": 2}]
+
+    assert col["cards"][0]["prices_usd"]["foil"]["market"] == 4.0
+    assert cat["cards"][0]["prices_usd"]["normal"]["market"] == 1.5
+    assert cat["cards"][0]["friends_have"] == [{"name": "Charlie", "qty": 2}]
+
+
+def test_coach_keeps_tools_constant_across_multi_round_thinking_lookups(client, alice, monkeypatch):
+    from app import ai
+
+    headers = alice[0]
+    deck_id = client.post("/api/decks", headers=headers, json={"name": "Trade Loop"}).json()["id"]
+    seen_tools = []
+
+    async def post(self, url, *, json, headers):
+        seen_tools.append([t["name"] for t in json["tools"]])
+        turn = len(seen_tools)
+        if turn < 5:
+            return httpx.Response(200, json={
+                "content": [
+                    {"type": "thinking", "thinking": f"step {turn}", "signature": f"sig_{turn}"},
+                    {"type": "tool_use", "name": "lookup_trade_market", "id": f"toolu_{turn}",
+                     "input": {"card_names": ["Jinx, Rebel"]}},
+                ],
+                "stop_reason": "tool_use",
+            })
+        return httpx.Response(200, json={
+            "content": [{"type": "text", "text": "Trade it for a Jinx, Rebel."}],
+            "stop_reason": "end_turn",
+        })
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-placeholder")
+    monkeypatch.setattr(ai.httpx.AsyncClient, "post", post)
+    r = client.post(f"/api/decks/{deck_id}/coach", headers=headers, json={"message": "What should I trade for?"})
+    assert r.status_code == 200, r.text
+    assert r.json()["reply"] == "Trade it for a Jinx, Rebel."
+    assert len(seen_tools) == 5
+    assert all(tools == seen_tools[0] for tools in seen_tools)
