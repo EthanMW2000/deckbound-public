@@ -78,8 +78,8 @@ export function CardImg({ card, className = "" }: { card: Card; className?: stri
     className={`cardimg ${card.orientation === "landscape" ? "landscape" : ""} ${className}`} />;
 }
 
-export function CardBack() {
-  return <div className="card-back"><Logo /></div>;
+export function CardBack({ sleeve }: { sleeve?: string | null } = {}) {
+  return <div className={`card-back${sleeve ? ` sleeve-${sleeve}` : ""}`}><Logo /></div>;
 }
 
 /** A card shown as art first: the image, optional corner chips, then a short caption.

@@ -794,4 +794,86 @@ def test_riftbound_three_player_first_turn_rules(client, alice, bob, friend):
         assert by_seat(s3, 3)["zones"]["hand"]["count"] == 5
 
 
+def test_showdown_focus_sleeves_and_spectator_privacy(client, alice, friend, bob):
+    host, p2, spec = alice[0], friend[0], bob[0]
+    t = create(client, host, game="riftbound", format="standard", capacity=2)
+    result(join(client, p2, t))
+    # Custom sleeve in lobby
+    sleeved = result(client.put(f"/api/tables/{t['id']}/sleeve", json={"sleeve": "crimson"}, headers=host))
+    assert by_seat(sleeved, 1)["sleeve"] == "crimson"
+    assert client.put(f"/api/tables/{t['id']}/sleeve", json={"sleeve": "invalid-color"}, headers=host).status_code == 422
+
+    cards = [
+        {"card_id": "ogn-002", "qty": 10, "zone": "main"},
+        {"card_id": "ogn-003", "qty": 4, "zone": "rune"},
+        {"card_id": "ogn-040", "qty": 1, "zone": "battlefield"},
+    ]
+    for headers in (host, p2):
+        d = deck(client, headers, game="riftbound", format="standard", cards=cards, legend_id="ogn-001")
+        result(select(client, headers, t, deck_id=d["id"]))
+    started = result(client.post(f"/api/tables/{t['id']}/start", headers=host))
+    assert by_seat(started, 1)["sleeve"] == "crimson"
+
+    # Third user joins as spectator AFTER table started and is full
+    spec_view = result(client.post("/api/tables/spectate", json={"invite_code": t["invite_code"]}, headers=spec))
+    assert spec_view["is_spectator"] is True
+    assert spec_view["your_seat"] == 0
+    assert spec_view["spectators"] == [{"display_name": "Bob"}]
+    # Spectator cannot see either player's private hand
+    assert "cards" not in by_seat(spec_view, 1)["zones"]["hand"]
+    assert "cards" not in by_seat(spec_view, 2)["zones"]["hand"]
+
+    ws_path = f"/ws/tables/{t['id']}"
+    with client.websocket_connect(ws_path, headers=host) as ws1, \
+         client.websocket_connect(ws_path, headers=p2) as ws2, \
+         client.websocket_connect(ws_path, headers=spec) as ws_spec:
+        recv(ws1)
+        recv(ws2)
+        recv(ws_spec)
+
+        # Spectator cannot mutate state
+        ws_spec.send_json({"type": "pass_turn"})
+        err = ws_spec.receive_json()
+        assert err["type"] == "error" and err["status"] == 403
+
+        # Live sleeve update via WS
+        ws2.send_json({"type": "set_sleeve", "sleeve": "cobalt"})
+        s1, s2, ss = recv(ws1), recv(ws2), recv(ws_spec)
+        assert by_seat(s1, 2)["sleeve"] == "cobalt"
+        assert by_seat(ss, 2)["sleeve"] == "cobalt"
+
+        # Showdown Focus + Pass Focus
+        bf_id = s1["battlefields"][0]["id"]
+        ws1.send_json({"type": "set_showdown", "active": True, "battlefield_id": bf_id})
+        s1, s2, ss = recv(ws1), recv(ws2), recv(ws_spec)
+        assert s1["turn"]["showdown"] is True
+        assert s1["turn"]["showdown_battlefield_id"] == bf_id
+        assert s1["turn"]["focus_seat"] == 1
+
+        ws1.send_json({"type": "pass_focus"})
+        s1, s2, ss = recv(ws1), recv(ws2), recv(ws_spec)
+        assert s1["turn"]["showdown"] is True
+        assert s1["turn"]["focus_seat"] == 2
+
+        # Both seats pass with empty stack -> Showdown concludes automatically
+        ws2.send_json({"type": "pass_focus"})
+        s1, s2, ss = recv(ws1), recv(ws2), recv(ws_spec)
+        assert s1["turn"]["showdown"] is False
+        assert s1["turn"]["focus_seat"] is None
+
+
+def test_sealed_pack_opener(client, alice):
+    h, _ = alice
+    sets = client.get("/api/sealed/sets", params={"game": "riftbound"}, headers=h)
+    assert sets.status_code == 200
+    assert isinstance(sets.json(), list)
+
+    opened = client.post("/api/sealed/open", json={"game": "riftbound", "packs": 3}, headers=h)
+    assert opened.status_code == 200
+    body = opened.json()
+    assert len(body["packs"]) == 3
+    assert all(len(p["cards"]) == 14 for p in body["packs"])
+    assert sum(item["qty"] for item in body["pool"]) == 42
+
+
 

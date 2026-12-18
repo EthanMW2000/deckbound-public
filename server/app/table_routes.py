@@ -52,6 +52,10 @@ class SelectPlaymat(tt.Input):
     scope: str = Field(default="seat", pattern="^(seat|table)$")
 
 
+class SelectSleeve(tt.Input):
+    sleeve: str | None = Field(default=None, max_length=32)
+
+
 async def _receive_frame(socket: WebSocket):
     frame = await socket.receive()
     if frame["type"] == "websocket.disconnect":
@@ -115,7 +119,7 @@ class TableHub:
     def read(self, table_id: str, user_id: str) -> dict:
         with self.db() as conn:
             state = tt.load(conn, table_id)
-            tt.seat_for(state, user_id)
+            tt.assert_member(state, user_id)
             return tt.project(state, user_id, self.lobby_decks(conn, state))
 
     async def change(self, user_id: str, operation) -> dict:
@@ -276,7 +280,8 @@ def router(db, authenticate, load_deck) -> APIRouter:
                 tt.deal_opening_hand(state["game"], seat_zones)
                 seat_data = {k: seat[k] for k in ("seat", "user_id", "display_name")} | {
                     "deck": summary, "zones": seat_zones, "life": life, "counters": {},
-                    "playmat": seat.get("playmat"), "battlefield_id": seat.get("battlefield_id"),
+                    "playmat": seat.get("playmat"), "sleeve": seat.get("sleeve"),
+                    "battlefield_id": seat.get("battlefield_id"),
                 }
                 if state["game"] == "riftbound":
                     seat_data["rune_pool"] = {"energy": 0, "power": {}}
@@ -289,6 +294,39 @@ def router(db, authenticate, load_deck) -> APIRouter:
             })
 
         return await hub.change(c.user_id, start)
+
+    @api.post("/api/tables/spectate")
+    async def spectate_table(body: JoinTable, c=session):
+        code = "".join(ch for ch in unicodedata.normalize("NFKC", body.invite_code) if ch.isalnum())
+
+        def join_as_spectator(conn):
+            row = conn.execute("SELECT id FROM tables WHERE invite_code = ?", (code,)).fetchone()
+            if not row:
+                raise HTTPException(404, "No table with that invite code.")
+            state = tt.load(conn, row["id"])
+            if any(seat["user_id"] == c.user_id for seat in state["seats"]):
+                return state
+            if tt.spectator_for(state, c.user_id) is not None:
+                return state
+            conn.execute("INSERT OR IGNORE INTO table_members VALUES (?, ?)", (state["id"], c.user_id))
+            return tt.append(conn, state["id"], state, {
+                "type": "spectated",
+                "spectator": {"user_id": c.user_id, "display_name": c.display_name},
+            })
+
+        return await hub.change(c.user_id, join_as_spectator)
+
+    @api.put("/api/tables/{table_id}/sleeve")
+    async def update_sleeve(table_id: str, body: SelectSleeve, c=session):
+        def apply(conn):
+            state = tt.load(conn, table_id)
+            tt.seat_for(state, c.user_id)
+            sleeve = tt.validate_sleeve(body.sleeve)
+            return tt.append(conn, table_id, state, {
+                "type": "sleeve", "user_id": c.user_id, "sleeve": sleeve,
+            })
+
+        return await hub.change(c.user_id, apply)
 
     @api.get("/api/tables/{table_id}/tokens")
     def list_tokens(table_id: str, c=session):

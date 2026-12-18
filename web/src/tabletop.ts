@@ -54,6 +54,9 @@ export type TableTurn = {
   phase: string;
   priority_seat: number;
   showdown: boolean;
+  focus_seat?: number | null;
+  showdown_battlefield_id?: string | null;
+  showdown_passed?: number[];
   started?: boolean;
   channeled?: number;
   drawn?: number;
@@ -78,6 +81,7 @@ export type TableSeat = {
   deck_id?: string | null;
   battlefield_id?: string | null;
   playmat?: string | null;
+  sleeve?: string | null;
   life?: number;
   counters?: Record<string, number>;
   rune_pool?: RunePoolState;
@@ -95,6 +99,8 @@ export type TableState = {
   capacity: number;
   status: "lobby" | "started";
   your_seat: number;
+  is_spectator?: boolean;
+  spectators?: { display_name: string }[];
   host_seat: number;
   playmat?: string | null;
   turn?: TableTurn;
@@ -119,9 +125,11 @@ export type TableAction =
   | { type: "shuffle"; zone: string }
   | { type: "reveal"; zone: string; card_id: string; revealed: boolean }
   | { type: "set_playmat"; playmat: string | null; scope: "seat" | "table" }
+  | { type: "set_sleeve"; sleeve: string | null }
   | { type: "pass_turn" }
   | { type: "set_phase"; phase: string }
-  | { type: "set_showdown"; active: boolean }
+  | { type: "set_showdown"; active: boolean; battlefield_id?: string | null }
+  | { type: "pass_focus" }
   | { type: "claim_battlefield"; battlefield_id: string; controller_seat?: number | null; contested?: boolean }
   | { type: "rune_pool"; energy?: number; domain?: string; value?: number }
   | { type: "push_stack"; from_zone?: string; card_id?: string; label?: string; target_ref?: string }
@@ -144,6 +152,22 @@ export type PlaymatOption = {
   subtitle: string;
   img: string | null;
 };
+
+export type SleeveOption = {
+  id: string;
+  name: string;
+  swatch: string;
+};
+
+export const SLEEVES: SleeveOption[] = [
+  { id: "obsidian", name: "Obsidian", swatch: "#26201c" },
+  { id: "crimson", name: "Crimson", swatch: "#8a2727" },
+  { id: "cobalt", name: "Cobalt", swatch: "#214e8a" },
+  { id: "emerald", name: "Emerald", swatch: "#1f6a47" },
+  { id: "amethyst", name: "Amethyst", swatch: "#5d3587" },
+  { id: "gold", name: "Gilded", swatch: "#9a7424" },
+  { id: "parchment", name: "Parchment", swatch: "#8a785c" },
+];
 
 export const PLAYMATS: PlaymatOption[] = [
   { id: "felt", name: "Classic Felt", game: "both", subtitle: "Deckbound dark felt", img: null },

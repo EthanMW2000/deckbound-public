@@ -422,6 +422,21 @@ main:has(.table-room-live) { max-width: none; width: 100%; padding: 6px 14px 10p
 .tt-token-custom { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
 .tt-token-custom-fields { display: grid; grid-template-columns: minmax(0, 1.3fr) 82px minmax(0, 1.4fr) auto; gap: 8px; align-items: center; }
 
+.tt-showdown-focus { display: inline-flex; align-items: center; gap: 6px; }
+.pm-sleeves { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.pm-sleeve-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.pm-sleeve-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: rgba(30, 24, 20, .85); color: var(--text); font-size: 12px; }
+.pm-sleeve-btn.selected { border-color: var(--copper); background: rgba(196, 128, 72, .18); }
+.pm-sleeve-dot { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(255,255,255,.35); }
+
+.card-back.sleeve-obsidian { background: radial-gradient(circle at 50% 35%, #342c27, #1b1613); border-color: rgba(210, 195, 175, .25); }
+.card-back.sleeve-crimson { background: radial-gradient(circle at 50% 35%, #9e2e2e, #4a1414); border-color: rgba(255, 180, 170, .35); }
+.card-back.sleeve-cobalt { background: radial-gradient(circle at 50% 35%, #285ea8, #112a4f); border-color: rgba(165, 210, 255, .35); }
+.card-back.sleeve-emerald { background: radial-gradient(circle at 50% 35%, #267d54, #103b27); border-color: rgba(165, 240, 205, .35); }
+.card-back.sleeve-amethyst { background: radial-gradient(circle at 50% 35%, #6e3fa0, #30184a); border-color: rgba(215, 180, 255, .35); }
+.card-back.sleeve-gold { background: radial-gradient(circle at 50% 35%, #b2872b, #543d0e); border-color: rgba(255, 228, 155, .45); }
+.card-back.sleeve-parchment { background: radial-gradient(circle at 50% 35%, #9c8869, #544633); border-color: rgba(245, 232, 205, .4); }
+
 @media (max-width: 1100px) {
   .tt-surface.has-drawer .tt-stage-wrap { grid-template-columns: minmax(0, 1fr); }
   .tt-drawer { position: fixed; right: 0; top: var(--header-h, 64px); bottom: 0; width: min(390px, 92vw); max-height: none; z-index: 40; box-shadow: -16px 0 32px -16px #000; }

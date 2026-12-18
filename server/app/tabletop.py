@@ -55,6 +55,17 @@ RIFTBOUND_PHASES = ("awaken", "beginning", "channel", "draw", "main", "end")
 ALLOWED_PLAYMATS = frozenset({
     "felt", "god-willow", "ahri", "navori", "simic", "selesnya",
 })
+ALLOWED_SLEEVES = frozenset({
+    "obsidian", "crimson", "cobalt", "emerald", "amethyst", "gold", "parchment",
+})
+
+
+def validate_sleeve(sleeve: str | None) -> str | None:
+    if sleeve is None or sleeve == "":
+        return None
+    if sleeve not in ALLOWED_SLEEVES:
+        raise HTTPException(422, f"Unknown sleeve '{sleeve}'.")
+    return sleeve
 
 
 def library(game: Game) -> str:
@@ -154,6 +165,9 @@ def initial_turn(game: Game, seats: list[dict]) -> dict:
         "phase": "beginning" if game == "magic" else "awaken",
         "priority_seat": first,
         "showdown": False,
+        "focus_seat": None,
+        "showdown_battlefield_id": None,
+        "showdown_passed": [],
         "started": False,
         "channeled": 0,
         "drawn": 0,
@@ -186,6 +200,23 @@ def seat_for(state: dict, user_id: str) -> dict:
     for seat in state["seats"]:
         if seat["user_id"] == user_id:
             return seat
+    raise HTTPException(404, "No table with that id.")
+
+
+def spectator_for(state: dict, user_id: str) -> dict | None:
+    for spec in state.get("spectators") or []:
+        if spec["user_id"] == user_id:
+            return spec
+    return None
+
+
+def assert_member(state: dict, user_id: str) -> dict | None:
+    """Return the user's seat dict if seated, None if spectating, or raise 404."""
+    for seat in state["seats"]:
+        if seat["user_id"] == user_id:
+            return seat
+    if spectator_for(state, user_id) is not None:
+        return None
     raise HTTPException(404, "No table with that id.")
 
 
@@ -228,10 +259,13 @@ def _project_card(entry: dict, viewer_seat: int, default_owner_seat: int) -> dic
 
 
 def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, include_zones: bool = True) -> dict:
-    own = seat_for(state, user_id)
+    own = assert_member(state, user_id)
+    viewer_seat = own["seat"] if own is not None else 0
     out = {key: state[key] for key in ("id", "version", "name", "game", "format", "mode", "capacity", "status")}
     out.update(
-        your_seat=own["seat"],
+        your_seat=viewer_seat,
+        is_spectator=own is None,
+        spectators=[{"display_name": s["display_name"]} for s in state.get("spectators") or []],
         host_seat=seat_for(state, state["host_id"])["seat"],
         rules_mode=state.get("rules_mode", "freeform"),
         seats=[],
@@ -243,6 +277,9 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
         turn.setdefault("started", False)
         turn.setdefault("channeled", 0)
         turn.setdefault("drawn", 0)
+        turn.setdefault("focus_seat", None)
+        turn.setdefault("showdown_battlefield_id", None)
+        turn.setdefault("showdown_passed", [])
         exp_ch, exp_dr = _turn_quotas(state, turn["active_seat"])
         turn["expected_channels"] = exp_ch
         turn["expected_draws"] = exp_dr
@@ -251,14 +288,14 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
         out["battlefields"] = [
             {
                 **bf,
-                "cards": [_project_card(c, own["seat"], bf.get("owner_seat") or 0) for c in bf.get("cards", [])],
+                "cards": [_project_card(c, viewer_seat, bf.get("owner_seat") or 0) for c in bf.get("cards", [])],
             }
             for bf in state.get("battlefields", [])
         ]
         history = state.get("history") or []
         redo_stack = state.get("redo_stack") or []
-        can_undo = bool(history and history[-1]["seat"] == own["seat"])
-        can_redo = bool(redo_stack and redo_stack[-1]["seat"] == own["seat"])
+        can_undo = bool(own is not None and history and history[-1]["seat"] == viewer_seat)
+        can_redo = bool(own is not None and redo_stack and redo_stack[-1]["seat"] == viewer_seat)
         out["can_undo"] = can_undo
         out["can_redo"] = can_redo
         if can_undo:
@@ -270,11 +307,13 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
     if user_id == state["host_id"]:
         out["invite_code"] = state["invite_code"]
     for seat in sorted(state["seats"], key=lambda s: s["seat"]):
-        mine = seat is own
+        mine = own is not None and seat is own
         view = {key: seat[key] for key in ("seat", "display_name")}
         view["deck"] = lobby_decks.get(seat["seat"]) if lobby_decks is not None else seat["deck"]
         if seat.get("playmat") is not None:
             view["playmat"] = seat["playmat"]
+        if seat.get("sleeve") is not None:
+            view["sleeve"] = seat["sleeve"]
         if mine and state["status"] == "lobby":
             view["deck_id"] = seat["deck_id"]
             if seat.get("battlefield_id") is not None:
@@ -288,7 +327,7 @@ def project(state: dict, user_id: str, lobby_decks: dict | None = None, *, inclu
                 zone_view: dict = {"count": len(pile)}
                 if not _shuffled_zone(zone, state["game"]):
                     if mine or zone not in ("hand", "sideboard"):
-                        zone_view["cards"] = [_project_card(c, own["seat"], seat["seat"]) for c in pile]
+                        zone_view["cards"] = [_project_card(c, viewer_seat, seat["seat"]) for c in pile]
                     elif revealed := [card for card in pile if card["revealed"]]:
                         zone_view["cards"] = revealed
                 view["zones"][zone] = zone_view
@@ -335,6 +374,10 @@ def apply_event(state: dict | None, event: dict) -> dict:
     assert state is not None
     if kind == "joined":
         state["seats"].append(event["seat"])
+    elif kind == "spectated":
+        specs = state.setdefault("spectators", [])
+        if not any(s["user_id"] == event["spectator"]["user_id"] for s in specs):
+            specs.append(event["spectator"])
     elif kind == "selected":
         updates = {"seat": event["seat"], "deck_id": event["deck_id"]}
         if "battlefield_id" in event:
@@ -347,6 +390,8 @@ def apply_event(state: dict | None, event: dict) -> dict:
             state["playmat"] = event["playmat"]
         else:
             seat_for(state, event["user_id"])["playmat"] = event["playmat"]
+    elif kind == "sleeve":
+        seat_for(state, event["user_id"])["sleeve"] = event["sleeve"]
     elif kind == "started":
         seats = event["seats"]
         state.update(
@@ -447,6 +492,16 @@ class SetPhase(Input):
 class SetShowdown(Input):
     type: Literal["set_showdown"]
     active: bool
+    battlefield_id: str | None = Field(default=None, max_length=32)
+
+
+class PassFocus(Input):
+    type: Literal["pass_focus"]
+
+
+class SetSleeve(Input):
+    type: Literal["set_sleeve"]
+    sleeve: str | None = Field(default=None, max_length=32)
 
 
 class ClaimBattlefield(Input):
@@ -536,7 +591,7 @@ class ConquerBattlefield(Input):
 
 ACTION = TypeAdapter(Annotated[
     Draw | Move | Flip | Tap | Counter | Life | Shuffle | Reveal | Mulligan
-    | SetPlaymat | PassTurn | SetPhase | SetShowdown | ClaimBattlefield
+    | SetPlaymat | SetSleeve | PassTurn | SetPhase | SetShowdown | PassFocus | ClaimBattlefield
     | RunePool | PushStack | PassPriority | CounterStack | ResolveStack
     | Undo | Redo | SetRulesMode | SpawnToken | RemoveToken
     | AutoPayRunes | AutoStartTurn | ConquerBattlefield,
@@ -821,6 +876,33 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         if game != "riftbound":
             raise HTTPException(422, "Showdown is only available in Riftbound.")
         turn["showdown"] = action["active"]
+        if action["active"]:
+            bf_id = action.get("battlefield_id")
+            if bf_id is not None:
+                _battlefield_by_id(state, bf_id)
+            turn["showdown_battlefield_id"] = bf_id
+            turn["focus_seat"] = seat["seat"]
+            turn["showdown_passed"] = []
+        else:
+            turn["showdown_battlefield_id"] = None
+            turn["focus_seat"] = None
+            turn["showdown_passed"] = []
+    elif kind == "pass_focus":
+        if game != "riftbound":
+            raise HTTPException(422, "Showdown focus is only available in Riftbound.")
+        if not turn.get("showdown"):
+            raise HTTPException(409, "No active Showdown.")
+        passed = turn.setdefault("showdown_passed", [])
+        if seat["seat"] not in passed:
+            passed.append(seat["seat"])
+        all_seats = {s["seat"] for s in state["seats"]}
+        if all_seats.issubset(set(passed)) and not stack:
+            turn["showdown"] = False
+            turn["focus_seat"] = None
+            turn["showdown_battlefield_id"] = None
+            turn["showdown_passed"] = []
+        else:
+            turn["focus_seat"] = _next_seat(state, seat["seat"])
     elif kind == "claim_battlefield":
         if game != "riftbound":
             raise HTTPException(422, "Shared battlefields are only available in Riftbound.")
@@ -868,6 +950,9 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
             "passed_seats": [seat["seat"]],
         })
         turn["priority_seat"] = _next_seat(state, seat["seat"])
+        if turn.get("showdown"):
+            turn["showdown_passed"] = []
+            turn["focus_seat"] = _next_seat(state, seat["seat"])
     elif kind == "pass_priority":
         if stack:
             top = stack[-1]
@@ -1075,6 +1160,8 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
 
 
 def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> dict:
+    if spectator_for(state, user_id) is not None and not any(s["user_id"] == user_id for s in state["seats"]):
+        raise HTTPException(403, "Spectators cannot modify table state.")
     seat = seat_for(state, user_id)
     if action["type"] == "set_playmat":
         pm = validate_playmat(action["playmat"])
@@ -1082,6 +1169,11 @@ def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> d
             raise HTTPException(403, "Only the host can change the table default playmat.")
         return append(conn, state["id"], state, {
             "type": "playmat", "user_id": user_id, "scope": action["scope"], "playmat": pm,
+        })
+    if action["type"] == "set_sleeve":
+        sl = validate_sleeve(action["sleeve"])
+        return append(conn, state["id"], state, {
+            "type": "sleeve", "user_id": user_id, "sleeve": sl,
         })
     if action["type"] == "set_rules_mode":
         if state["host_id"] != user_id:

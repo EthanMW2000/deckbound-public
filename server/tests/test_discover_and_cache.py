@@ -194,3 +194,111 @@ def test_fts5_upgrade_on_preexisting_populated_db_and_restart(tmp_path, monkeypa
         ).fetchall()
         assert [r["id"] for r in hits] == ["mtg-bolt"]
 
+
+def test_copies_sort_by_newest(client, alice):
+    h, _ = alice
+    c1 = client.post("/api/copies", json={"card_id": "ogn-001", "finish": "normal", "qty": 1}, headers=h)
+    assert c1.status_code == 201
+    c2 = client.post("/api/copies", json={"card_id": "ogn-002", "finish": "normal", "qty": 2}, headers=h)
+    assert c2.status_code == 201
+    c3 = client.post("/api/copies", json={"card_id": "ogn-003", "finish": "normal", "qty": 1}, headers=h)
+    assert c3.status_code == 201
+
+    # Give deterministic timestamps so ordering is independent of same-second SQLite datetime('now')
+    with main.db() as conn:
+        conn.execute("UPDATE copies SET created_at = '2026-01-01 00:00:01', updated_at = '2026-01-01 00:00:01' WHERE id = ?", (c1.json()["id"],))
+        conn.execute("UPDATE copies SET created_at = '2026-01-01 00:00:02', updated_at = '2026-01-01 00:00:02' WHERE id = ?", (c2.json()["id"],))
+        conn.execute("UPDATE copies SET created_at = '2026-01-01 00:00:03', updated_at = '2026-01-01 00:00:03' WHERE id = ?", (c3.json()["id"],))
+        conn.commit()
+
+    r = client.get("/api/copies", params={"game": "riftbound", "sort": "newest"}, headers=h)
+    assert r.status_code == 200
+    assert [x["card"]["id"] for x in r.json()] == ["ogn-003", "ogn-002", "ogn-001"]
+
+    # Adding more copies to ogn-001 bumps its updated_at to the top
+    with main.db() as conn:
+        conn.execute("UPDATE copies SET updated_at = '2026-01-01 00:00:10' WHERE id = ?", (c1.json()["id"],))
+        conn.commit()
+    r2 = client.get("/api/copies", params={"game": "riftbound", "sort": "newest"}, headers=h)
+    assert r2.status_code == 200
+    assert [x["card"]["id"] for x in r2.json()] == ["ogn-001", "ogn-003", "ogn-002"]
+
+
+def test_all_riftbound_precons_have_exact_official_lists():
+    from app import precons
+
+    assert len(precons.RIFTBOUND_PRECONS) == 7
+    for spec in precons.RIFTBOUND_PRECONS:
+        assert spec["source"] == "Riot Games / UVS (Official Precon)"
+        assert spec.get("main"), f"{spec['id']} missing main list"
+        assert sum(q for _, q in spec["main"]) in (39, 40), f"{spec['id']} unexpected main count"
+        assert sum(q for _, q in spec["runes"]) == 12, f"{spec['id']} unexpected rune count"
+        assert spec.get("battlefields"), f"{spec['id']} missing battlefields"
+
+
+def test_discover_meta_decks_preview_import_and_cache(client, alice, monkeypatch):
+    from app import meta
+
+    h, _ = alice
+    calls = {"legends": 0, "consensus": 0}
+
+    async def fake_legends():
+        calls["legends"] += 1
+        return [
+            {
+                "legendName": "Jinx, Loose Cannon",
+                "lists": 14,
+                "sharePct": 11.2,
+                "winRatePct": 58.4,
+                "games": 84,
+            }
+        ]
+
+    async def fake_consensus(legend_name: str):
+        calls["consensus"] += 1
+        return {
+            "legend": legend_name,
+            "total_lists": 14,
+            "consensus": {
+                "main": [
+                    {"cardId": "ogn-002", "avgCopies": 3.0},
+                    {"cardId": "ogn-003", "avgCopies": 2.0},
+                    {"cardId": "missing-999", "avgCopies": 1.0},
+                ],
+                "runes": [{"cardId": "ogn-010", "avgCopies": 12.0}],
+                "sideboard": [{"cardId": "ogn-004", "avgCopies": 2.0}],
+            },
+            "lists": [],
+        }
+
+    monkeypatch.setattr(meta, "fetch_meta_legends", fake_legends)
+    monkeypatch.setattr(meta, "fetch_meta_consensus", fake_consensus)
+
+    r = client.get("/api/discover/meta", headers=h)
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert len(items) == 1
+    assert items[0]["id"] == "meta:jinx-loose-cannon"
+    assert items[0]["meta_share_pct"] == 11.2
+    assert items[0]["legend_id"] == "ogn-001"
+
+    # Second call uses SQLite cache
+    r_cached = client.get("/api/discover/meta", headers=h)
+    assert r_cached.status_code == 200
+    assert calls["legends"] == 1
+
+    # Detail preview resolves cards and reports unmatched IDs
+    detail = client.get("/api/discover/precons/meta:jinx-loose-cannon", headers=h)
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["legend"]["id"] == "ogn-001"
+    assert body["unmatched"] == ["missing-999"]
+    assert any(c["card"]["id"] == "ogn-002" and c["qty"] == 3 and c["zone"] == "main" for c in body["cards"])
+    assert any(c["card"]["id"] == "ogn-004" and c["qty"] == 2 and c["zone"] == "side" for c in body["cards"])
+
+    # Import into user's decks works via shared /import endpoint
+    imp = client.post("/api/discover/precons/meta:jinx-loose-cannon/import", json={"status": "idea"}, headers=h)
+    assert imp.status_code == 201
+    assert imp.json()["legend"]["id"] == "ogn-001"
+    assert calls["consensus"] == 1
+

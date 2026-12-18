@@ -60,3 +60,41 @@ def by_name(conn: sqlite3.Connection, data: dict | None) -> dict[str, tuple[floa
             if rate > out.get(r["clean_name"], (0, 0))[0]:
                 out[r["clean_name"]] = (rate, copies)
     return out
+
+
+async def fetch_meta_legends() -> list[dict] | None:
+    """Fetch top regional Top-8 tournament legends from BoundRift's public deck-set API."""
+    if not SOURCE:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "deckbound-api/1.0 (personal use)"}) as client:
+            r = await client.get(f"{SOURCE}/stats/deck-set", params={"event_category": "regional", "cohort": "top8"})
+            r.raise_for_status()
+            d = r.json()
+        return d.get("legends") or []
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        log.warning("meta legends fetch failed: %s", e)
+        return None
+
+
+async def fetch_meta_consensus(legend_name: str) -> dict | None:
+    """Fetch regional Top-8 consensus decklist (main/runes/sideboard) for one Riftbound Legend."""
+    if not SOURCE:
+        return None
+    try:
+        async with httpx.AsyncClient(timeout=15, headers={"User-Agent": "deckbound-api/1.0 (personal use)"}) as client:
+            r = await client.get(
+                f"{SOURCE}/stats/deck-set",
+                params={"event_category": "regional", "cohort": "top8", "legend": legend_name},
+            )
+            r.raise_for_status()
+            d = r.json()
+        return {
+            "legend": legend_name,
+            "total_lists": d.get("totalLists") or 0,
+            "consensus": d.get("consensus") or {},
+            "lists": (d.get("lists") or [])[:5],
+        }
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+        log.warning("meta consensus for %s failed: %s", legend_name, e)
+        return None

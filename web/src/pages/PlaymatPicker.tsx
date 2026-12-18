@@ -1,37 +1,42 @@
 import { useState } from "react";
 import type { Game } from "../types";
-import { PLAYMATS, playmatOption } from "../tabletop";
+import { PLAYMATS, SLEEVES, playmatOption } from "../tabletop";
 import { Modal } from "../ui";
 
 export function PlaymatPicker({
   game,
   currentSeatMat,
   currentTableMat,
+  currentSleeve,
   isHost,
   dimArtwork,
   onToggleDim,
   onSelect,
+  onSelectSleeve,
   onClose,
 }: {
   game: Game;
   currentSeatMat: string | null | undefined;
   currentTableMat: string | null | undefined;
+  currentSleeve?: string | null;
   isHost: boolean;
   dimArtwork: boolean;
   onToggleDim: (dim: boolean) => void;
   onSelect: (playmat: string | null, scope: "seat" | "table") => void;
+  onSelectSleeve?: (sleeve: string) => void;
   onClose: () => void;
 }) {
   const [scope, setScope] = useState<"seat" | "table">("seat");
   const activeId = (scope === "table" ? currentTableMat : (currentSeatMat ?? currentTableMat)) ?? null;
   const activeOpt = playmatOption(activeId, game);
+  const activeSleeve = currentSleeve || "obsidian";
 
-  return <Modal onClose={onClose} label="Choose playmat">
+  return <Modal onClose={onClose} label="Choose playmat and sleeves">
     <div className="pm-modal">
       <div className="pm-head">
         <div>
           <span className="table-eyebrow">Table surface</span>
-          <h2>Playmat artwork</h2>
+          <h2>Playmat &amp; sleeves</h2>
           <p className="muted">Native high-resolution artwork with a dark scrim so cards stay readable.</p>
         </div>
         {isHost && <div className="btns pm-scope" role="group" aria-label="Playmat scope">
@@ -64,6 +69,25 @@ export function PlaymatPicker({
           </button>;
         })}
       </div>
+      {onSelectSleeve && (
+        <div className="pm-sleeves">
+          <span className="table-eyebrow">My card sleeves</span>
+          <div className="pm-sleeve-row" role="group" aria-label="Card sleeve color">
+            {SLEEVES.map((s) => (
+              <button
+                key={s.id}
+                type="button"
+                className={`pm-sleeve-btn ${activeSleeve === s.id ? "selected" : ""}`}
+                aria-pressed={activeSleeve === s.id}
+                onClick={() => onSelectSleeve(s.id)}
+              >
+                <span className="pm-sleeve-dot" style={{ background: s.swatch }} aria-hidden="true" />
+                <span>{s.name}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       <div className="pm-foot">
         <label className="pm-dim-toggle">
           <input type="checkbox" checked={dimArtwork} onChange={(e) => onToggleDim(e.target.checked)} />

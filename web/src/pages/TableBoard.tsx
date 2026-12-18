@@ -53,6 +53,7 @@ function TableCardTile({
   game,
   selected,
   compact = false,
+  sleeve,
   onInspect,
   onTap,
   onHoverStart,
@@ -67,6 +68,7 @@ function TableCardTile({
   game: "magic" | "riftbound";
   selected: boolean;
   compact?: boolean;
+  sleeve?: string | null;
   onInspect: () => void;
   onTap?: () => void;
   onHoverStart: (e: React.MouseEvent, card: TableCardInfo, entry: TableCard) => void;
@@ -117,7 +119,7 @@ function TableCardTile({
       <div className="tt-card-art">
         {!hiddenFromViewer && card.img_url
           ? <img src={card.img_url} alt={card.name} loading="lazy" draggable={false} />
-          : <CardBack />}
+          : <CardBack sleeve={sleeve} />}
         {tapped && <span className="tt-card-state">{game === "riftbound" ? "EXH" : "TAP"}</span>}
         {face_down && <span className="tt-card-hidden">Hidden</span>}
         {revealed && <span className="tt-card-revealed">Shown</span>}
@@ -147,6 +149,7 @@ function PileStack({
   count,
   topCard,
   faceDown = false,
+  sleeve,
   zone,
   mine,
   live,
@@ -165,6 +168,7 @@ function PileStack({
   count: number;
   topCard?: TableCard;
   faceDown?: boolean;
+  sleeve?: string | null;
   zone: string;
   mine: boolean;
   live: boolean;
@@ -216,7 +220,7 @@ function PileStack({
         {count === 0 ? (
           <div className="tt-pile-empty">Empty</div>
         ) : faceDown || !topCard?.card.img_url ? (
-          <CardBack />
+          <CardBack sleeve={sleeve} />
         ) : (
           <img src={topCard.card.img_url} alt={topCard.card.name} loading="lazy" draggable={false} />
         )}
@@ -238,9 +242,11 @@ export function TableBoard({
   log: LogEntry[];
   send: Send;
 }) {
+  const isSpectator = Boolean(table.is_spectator);
+  const canAct = live && !isSpectator;
   const own = table.seats.find((s) => s.seat === table.your_seat);
   const opponents = table.seats.filter((s) => s.seat !== table.your_seat);
-  const isHost = table.your_seat === table.host_seat;
+  const isHost = !isSpectator && table.your_seat === table.host_seat;
   const main = mainPile(table.game);
   const phases = table.game === "magic" ? MAGIC_PHASES : RIFTBOUND_PHASES;
   const stackName = table.game === "magic" ? "Stack" : "Chain";
@@ -734,14 +740,39 @@ export function TableBoard({
                 ))}
               </div>
               {table.game === "riftbound" && (
-                <button
-                  type="button"
-                  className={`tt-phase-btn ${turn.showdown ? "is-showdown" : ""}`}
-                  disabled={!live}
-                  onClick={() => act({ type: "set_showdown", active: !turn.showdown })}
-                >
-                  {turn.showdown ? "Showdown active" : "Showdown"}
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className={`tt-phase-btn ${turn.showdown ? "is-showdown" : ""}`}
+                    disabled={!canAct}
+                    onClick={() => act({ type: "set_showdown", active: !turn.showdown })}
+                  >
+                    {turn.showdown ? "End Showdown" : "Showdown"}
+                  </button>
+                  {turn.showdown && (() => {
+                    const focusSeat = table.seats.find((s) => s.seat === turn.focus_seat);
+                    const focusBf = battlefields.find((b) => b.id === turn.showdown_battlefield_id);
+                    const isMyFocus = !isSpectator && turn.focus_seat === table.your_seat;
+                    return (
+                      <span className="tt-showdown-focus">
+                        <span className={`chip ${isMyFocus ? "gold" : ""}`}>
+                          Focus: {isMyFocus ? "You" : (focusSeat?.display_name ?? `Seat ${turn.focus_seat ?? "?"}`)}
+                          {focusBf ? ` · ${focusBf.name}` : ""}
+                        </span>
+                        {!isSpectator && (
+                          <button
+                            type="button"
+                            className={`tt-phase-btn ${isMyFocus ? "is-showdown" : ""}`}
+                            disabled={!canAct}
+                            onClick={() => act({ type: "pass_focus" })}
+                          >
+                            Pass focus
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })()}
+                </>
               )}
               {isMyTurn && (
                 <button
@@ -901,10 +932,24 @@ export function TableBoard({
                           >
                             {isMineCtrl ? "Clear" : "Claim"}
                           </button>
+                          {!isSpectator && (
+                            <button
+                              type="button"
+                              className={`tt-mini-btn ${turn?.showdown && turn?.showdown_battlefield_id === bf.id ? "tt-conquer-btn" : ""}`}
+                              disabled={!canAct}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const activeHere = Boolean(turn?.showdown && turn?.showdown_battlefield_id === bf.id);
+                                act({ type: "set_showdown", active: !activeHere, battlefield_id: activeHere ? null : bf.id });
+                              }}
+                            >
+                              {turn?.showdown && turn?.showdown_battlefield_id === bf.id ? "End Showdown" : "Showdown"}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="tt-mini-btn"
-                            disabled={!live}
+                            disabled={!canAct}
                             onClick={(e) => {
                               e.stopPropagation();
                               act({
@@ -1168,6 +1213,7 @@ export function TableBoard({
                       label="Rune deck"
                       count={zones.rune_deck?.count ?? 0}
                       faceDown
+                      sleeve={own?.sleeve}
                       zone="rune_deck"
                       mine
                       live={live}
@@ -1186,6 +1232,7 @@ export function TableBoard({
                       label="Main deck"
                       count={zones.deck?.count ?? 0}
                       faceDown
+                      sleeve={own?.sleeve}
                       zone="deck"
                       mine
                       live={live}
@@ -1278,6 +1325,7 @@ export function TableBoard({
                       label="Library"
                       count={zones.library?.count ?? 0}
                       faceDown
+                      sleeve={own?.sleeve}
                       zone="library"
                       mine
                       live={live}
@@ -1804,16 +1852,18 @@ export function TableBoard({
         </div>
       )}
 
-      {/* Playmat Picker Modal */}
+      {/* Playmat & Sleeves Picker Modal */}
       {playmatOpen && (
         <PlaymatPicker
           game={table.game}
           currentSeatMat={own?.playmat}
           currentTableMat={table.playmat}
+          currentSleeve={own?.sleeve}
           isHost={isHost}
           dimArtwork={dimArtwork}
           onToggleDim={toggleDim}
           onSelect={(pm, scope) => act({ type: "set_playmat", playmat: pm, scope })}
+          onSelectSleeve={!isSpectator ? (sleeve) => act({ type: "set_sleeve", sleeve }) : undefined}
           onClose={() => setPlaymatOpen(false)}
         />
       )}
