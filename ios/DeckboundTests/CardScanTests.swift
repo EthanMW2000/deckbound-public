@@ -59,4 +59,29 @@ final class CardScanTests: XCTestCase {
         XCTAssertTrue(normalNames.contains("Noxus Hopeful"))
         XCTAssertFalse(normalNames.contains("TANK"))
     }
+
+    @MainActor
+    func testSharedTokenFaceWaitsForCollectorNumber() async throws {
+        let buff = try makeCard(id: "unl-t02", name: "Bird // Buff")
+        let gold = try makeCard(id: "unl-t02g", name: "Bird // Gold")
+        var added: [String] = []
+        let matcher = ScanMatcher(fetch: { $0 == gold.id ? gold : nil }, search: { _ in [buff, gold] })
+        matcher.onMatch = { added.append($0.id) }
+        let start = Date()
+        func show(_ lines: [String], from: Double, to: Double) async throws {
+            for t in stride(from: from, through: to, by: 0.5) {
+                matcher.see(lines, at: start.addingTimeInterval(t))
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        try await show(["TOKEN UNIT", "Bird"], from: 0, to: 4)
+        XCTAssertEqual(added, [])
+        try await show(["TOKEN UNIT", "Bird", "UNL • T02g • EN"], from: 4.5, to: 6)
+        XCTAssertEqual(added, ["unl-t02g"])
+        // The number turning unreadable neither swaps the token nor counts it again.
+        try await show(["TOKEN UNIT", "Bird"], from: 6.5, to: 12)
+        try await show(["TOKEN UNIT", "Bird", "UNL • T02g • EN"], from: 12.5, to: 14)
+        XCTAssertEqual(added, ["unl-t02g"])
+    }
 }

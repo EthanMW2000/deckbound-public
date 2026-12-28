@@ -239,7 +239,7 @@ final class ScanMatcher {
         // One card per frame: the one already in view if it's still named, else the most specific read.
         let byDetail = named.sorted { ($0.name.contains(",") ? 1 : 0, $0.name.count) > ($1.name.contains(",") ? 1 : 0, $1.name.count) }
         // A number card without its name in view is only trusted once no name in frame could still name a card.
-        let nameOpen = names.contains { name in byName[name.lowercased()].map { match(name, in: $0, text: text) != nil } ?? true }
+        let nameOpen = names.contains { name in byName[name.lowercased()].map { !hits(name, in: $0, text: text).isEmpty } ?? true }
         let unnamed = nameOpen ? [] : numbered.filter { c in !confirmed.contains { $0.id == c.id } && c.id != verified }
         let top = confirmed + byDetail.map(\.card)
         // A held card whose number is still read stays chosen until a name match names another card.
@@ -274,7 +274,7 @@ final class ScanMatcher {
 
     /// Search results matching a read name: the exact clean name, or the title alone ("Unforgiven") when the
     /// champion ("Yasuo") is also somewhere in the frame, which covers glare-mangled reads like "YYASUO".
-    private func match(_ name: String, in results: [Card], text: String) -> Card? {
+    private func hits(_ name: String, in results: [Card], text: String) -> [Card] {
         let want = letters(name)
         var hits = results.filter { $0.scanFaceNames.contains { letters($0) == want } }
         if hits.isEmpty, !name.contains(",") {
@@ -282,6 +282,17 @@ final class ScanMatcher {
                 $0.cleanName.contains(",") && letters(String($0.cleanName.drop { $0 != "," })) == want
                     && text.contains(letters($0.scanHead))
             }
+            guard Set(hits.map(\.scanKey)).count == 1 else { return [] }
+        }
+        return hits
+    }
+
+    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues one already added and still
+    /// in view; otherwise the collector number has to pick the token.
+    private func match(_ name: String, in results: [Card], text: String) -> Card? {
+        var hits = self.hits(name, in: results, text: text)
+        if Set(hits.map(\.scanKey)).count > 1 {
+            hits = hits.filter { inViewSince[$0.scanKey] != nil && lastSeen[$0.scanKey] != nil }
             guard Set(hits.map(\.scanKey)).count == 1 else { return nil }
         }
         return hits.first { $0.variant == "base" } ?? hits.first
