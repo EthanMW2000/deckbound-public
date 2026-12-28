@@ -456,6 +456,7 @@ private struct SeatPreviewTile: View {
                             endPoint: .bottom
                         )
                     )
+                    .allowsHitTesting(false)
             } else {
                 LinearGradient(
                     colors: [accent.opacity(0.28), Theme.bgDark.opacity(0.95)],
@@ -463,6 +464,7 @@ private struct SeatPreviewTile: View {
                     endPoint: .bottomTrailing
                 )
                 .frame(height: 82)
+                .allowsHitTesting(false)
             }
 
             VStack(alignment: .leading, spacing: 3) {
@@ -485,6 +487,7 @@ private struct SeatPreviewTile: View {
         }
         .frame(height: 82)
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: 10))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(accent.opacity(seat.domains.isEmpty ? 0.25 : 0.6), lineWidth: 1.2)
@@ -637,7 +640,7 @@ struct TabletopSessionView: View {
                 rightColumn
             }
             .padding(4)
-            .ignoresSafeArea(edges: .all)
+            .ignoresSafeArea(edges: .vertical)
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -901,6 +904,7 @@ private struct PlayerQuadrantView: View {
                         lineWidth: reachedTarget ? 2.5 : 1.5
                     )
                     .padding(5)
+                    .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
                     topBar
@@ -912,7 +916,9 @@ private struct PlayerQuadrantView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
             }
+            .frame(width: geo.size.width, height: geo.size.height)
             .clipShape(RoundedRectangle(cornerRadius: 14))
+            .contentShape(RoundedRectangle(cornerRadius: 14))
             .rotationEffect(.degrees(isFlipped ? 180 : 0))
         }
         .task(id: seat.legendImgUrl) {
@@ -949,6 +955,9 @@ private struct PlayerQuadrantView: View {
                 endRadius: max(size.width, size.height) * 0.7
             )
         }
+        .frame(width: size.width, height: size.height)
+        .clipped()
+        .allowsHitTesting(false)
     }
 
     private var topBar: some View {
