@@ -141,7 +141,7 @@ export type TableAction =
   | { type: "set_rules_mode"; rules_mode: RulesMode }
   | { type: "spawn_token"; to_zone: string; card_id?: string; name?: string; might?: number; text?: string; count?: number }
   | { type: "remove_token"; zone: string; card_id: string }
-  | { type: "auto_pay_runes"; energy: number; power: number; domain?: string; label?: string }
+  | { type: "auto_pay_runes"; energy: number; power: number; domains?: string[]; label?: string }
   | { type: "auto_start_turn" }
   | { type: "conquer_battlefield"; battlefield_id: string; score?: boolean };
 

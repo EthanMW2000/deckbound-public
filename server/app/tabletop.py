@@ -576,6 +576,7 @@ class AutoPayRunes(Input):
     energy: int = Field(default=0, ge=0, le=20)
     power: int = Field(default=0, ge=0, le=10)
     domain: str | None = Field(default=None, max_length=24)
+    domains: list[Annotated[str, Field(max_length=24)]] = Field(default_factory=list, max_length=8)
     label: str | None = Field(default=None, max_length=80)
 
 
@@ -724,6 +725,45 @@ def _play(state: dict, seat: dict, action: dict, order: list[str] | None) -> Non
         if len(history) > MAX_UNDO:
             del history[:-MAX_UNDO]
         redo_stack.clear()
+
+
+def _power_domains(action: dict) -> set[str]:
+    return {d.strip().lower() for d in [*action.get("domains", []), action.get("domain") or ""]} - {"", "colorless"}
+
+
+def _pays_power(rune: dict, wanted: set[str]) -> bool:
+    return not wanted or any(d.lower() in wanted for d in rune["card"].get("domains") or [])
+
+
+def _check_guided(state: dict, seat: dict, action: dict) -> None:
+    """Guided rules checked only when an action is played, so tables whose saved events predate a rule still load."""
+    if state.get("rules_mode") != "guided":
+        return
+    kind = action["type"]
+    turn, stack = state.get("turn") or {}, state.get("stack") or []
+    if kind in ("move", "flip") and state["game"] == "riftbound":
+        zone = action["to_zone"] if kind == "move" else action["zone"]
+        hides = action.get("face_down")
+        if kind == "move" and hides is None and zone != action["from_zone"] and (zone == "board" or _is_bf_zone(zone)):
+            # Moves between Base and battlefields keep a hidden card hidden.
+            source = action["from_zone"]
+            cards = _battlefield_by_id(state, source[3:])["cards"] if _is_bf_zone(source) else seat["zones"].get(source, [])
+            hides = any(c["instance_id"] == action["card_id"] and c.get("face_down") for c in cards)
+        if not hides:
+            return
+        if not _is_bf_zone(zone) or _battlefield_by_id(state, zone[3:]).get("controller_seat") != seat["seat"]:
+            raise HTTPException(409, "Guided mode: cards can only be hidden at a battlefield you control.")
+    elif kind == "pass_focus" and turn.get("showdown") and turn.get("focus_seat") != seat["seat"]:
+        raise HTTPException(409, "Guided mode: only the player with focus can pass it.")
+    elif kind == "resolve_stack" and action.get("stack_id"):
+        # A countered item leaves the stack right away, wherever it sits.
+        if any(i["id"] == action["stack_id"] and not i.get("countered") for i in stack[:-1]):
+            raise HTTPException(409, "Guided mode: resolve the top item first.")
+    elif kind == "auto_pay_runes" and action["power"]:
+        wanted = _power_domains(action)
+        if sum(_pays_power(r, wanted) for r in seat["zones"].get("runes", [])) < action["power"]:
+            names = " or ".join(sorted(d.title() for d in wanted))
+            raise HTTPException(409, f"Guided mode: not enough {names or 'recyclable'} runes in play to recycle {action['power']} Power.")
 
 
 def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) -> None:
@@ -1042,7 +1082,7 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         pool = seat.setdefault("rune_pool", {"energy": 0, "power": {}})
         energy_need = action["energy"]
         power_need = action["power"]
-        domain = (action.get("domain") or "").strip()
+        wanted = _power_domains(action)
         from_pool = min(pool.get("energy", 0), energy_need)
         energy_from_runes = energy_need - from_pool
         runes_pile = piles["runes"]
@@ -1056,12 +1096,7 @@ def _apply_play(state: dict, seat: dict, action: dict, order: list[str] | None) 
         for r in ready_runes[:energy_from_runes]:
             r["tapped"] = True
         if power_need:
-            def _domain_score(r: dict) -> tuple[int, int]:
-                domains = r["card"].get("domains") or []
-                matches = 0 if (domain and any(d.lower() == domain.lower() for d in domains)) else 1
-                exhausted_first = 0 if r.get("tapped") else 1
-                return (matches, exhausted_first)
-            to_recycle = sorted(runes_pile, key=_domain_score)[:power_need]
+            to_recycle = sorted(runes_pile, key=lambda r: (not _pays_power(r, wanted), not r.get("tapped")))[:power_need]
             for r in to_recycle:
                 _move_card(runes_pile, piles["rune_deck"], r, "bottom")
     elif kind == "auto_start_turn":
@@ -1183,6 +1218,7 @@ def play(conn: sqlite3.Connection, state: dict, user_id: str, action: dict) -> d
         })
     if state["status"] != "started":
         raise HTTPException(409, "Start the table before playing.")
+    _check_guided(state, seat, action)
     order = None
     if action["type"] == "shuffle":
         zone = action.get("zone", library(state["game"]))

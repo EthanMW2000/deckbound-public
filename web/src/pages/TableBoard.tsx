@@ -473,6 +473,8 @@ export function TableBoard({
   const canNormalChannel = !isGuided || (!mulliganPending && isMyTurn && remainingChannels > 0);
   const canStartTurn = isMyTurn && (!isGuided || (!mulliganPending && !turnStarted));
 
+  const canHideAt = (zone: string) => !isGuided || table.game !== "riftbound"
+    || battlefields.some((b) => `bf:${b.id}` === zone && b.controller_seat === table.your_seat);
   const destinationOptions = useMemo(() => {
     const base = Object.keys(zones).map((z) => ({ id: z, label: zoneLabel(z) }));
     if (table.game === "riftbound") {
@@ -763,7 +765,7 @@ export function TableBoard({
                           <button
                             type="button"
                             className={`tt-phase-btn ${isMyFocus ? "is-showdown" : ""}`}
-                            disabled={!canAct}
+                            disabled={!canAct || (isGuided && !isMyFocus)}
                             onClick={() => act({ type: "pass_focus" })}
                           >
                             Pass focus
@@ -1560,6 +1562,7 @@ export function TableBoard({
                     {[...stack].reverse().map((item, idx) => {
                       const ctrl = table.seats.find((s) => s.seat === item.controller_seat);
                       const isTop = idx === 0;
+                      const canResolve = live && (!isGuided || isTop || item.countered);
                       return (
                         <li key={item.id} className={`tt-stack-item ${item.countered ? "is-countered" : ""} ${isTop ? "is-top" : ""}`}>
                           <div className="tt-stack-item-head">
@@ -1593,7 +1596,7 @@ export function TableBoard({
                             <button
                               type="button"
                               className="primary"
-                              disabled={!live}
+                              disabled={!canResolve}
                               onClick={() => act({ type: "resolve_stack", stack_id: item.id })}
                             >
                               Resolve
@@ -1601,7 +1604,7 @@ export function TableBoard({
                             {item.card && (
                               <button
                                 type="button"
-                                disabled={!live}
+                                disabled={!canResolve}
                                 onClick={() => act({ type: "resolve_stack", stack_id: item.id, to_zone: table.game === "magic" ? "graveyard" : "trash" })}
                               >
                                 To {table.game === "magic" ? "graveyard" : "trash"}
@@ -1725,7 +1728,7 @@ export function TableBoard({
                               type: "auto_pay_runes",
                               energy: liveInspected.card.energy ?? 0,
                               power: liveInspected.card.power ?? 0,
-                              domain: liveInspected.card.domains?.[0],
+                              domains: liveInspected.card.domains ?? [],
                               label: liveInspected.card.name,
                             })}
                           >
@@ -1774,8 +1777,10 @@ export function TableBoard({
                         {(moveDest === "board" || moveDest === "battlefield" || moveDest.startsWith("bf:")) && (
                           <button
                             type="button"
-                            disabled={!live}
-                            title="Place face-down so opponents only see a card back until you flip it face-up"
+                            disabled={!live || !canHideAt(moveDest)}
+                            title={canHideAt(moveDest)
+                              ? "Place face-down so opponents only see a card back until you flip it face-up"
+                              : "Guided mode: cards can only be hidden at a battlefield you control"}
                             onClick={() => act({
                               type: "move",
                               from_zone: liveInspected.zone!,
