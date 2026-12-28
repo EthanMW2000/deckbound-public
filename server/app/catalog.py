@@ -198,6 +198,40 @@ def _card_row(c: dict) -> tuple:
     )
 
 
+def _replace_dotgg_tokens(conn: sqlite3.Connection, cards: list[dict]) -> None:
+    """Move copies and deck entries from DotGG token rows to the RiftHunt row that now covers the same card."""
+    incoming = {c["id"] for c in cards if c.get("id") and c.get("name")}
+    by_norm: dict[str, str] = {}
+    for c in cards:
+        if c.get("id") in incoming and not c["id"].startswith("dotgg:"):
+            for key in _norm_card_ids(c["id"]) | _norm_card_ids(c.get("riftboundId")):
+                by_norm.setdefault(key, c["id"])
+    stale = [r[0] for r in conn.execute(
+        "SELECT id FROM cards WHERE game = 'riftbound' AND supertype = 'Token' AND id LIKE 'dotgg:%'")]
+    for old in stale:
+        new = by_norm.get(old.lower().removeprefix("dotgg:"))
+        if old in incoming or not new:
+            continue
+        for copy_id, qty in conn.execute("SELECT id, qty FROM copies WHERE card_id = ?", (old,)).fetchall():
+            twin = conn.execute(
+                "SELECT k.id FROM copies k JOIN copies o ON o.id = ? WHERE k.card_id = ? AND k.finish = o.finish "
+                "AND k.notes = o.notes AND k.owner_id IS o.owner_id AND k.deck_id IS o.deck_id "
+                "AND k.workspace_id IS o.workspace_id", (copy_id, new)).fetchone()
+            if twin:
+                conn.execute("UPDATE copies SET qty = qty + ? WHERE id = ?", (qty, twin[0]))
+                conn.execute("DELETE FROM copies WHERE id = ?", (copy_id,))
+            else:
+                conn.execute("UPDATE copies SET card_id = ? WHERE id = ?", (new, copy_id))
+        conn.execute("INSERT INTO deck_cards (deck_id, card_id, zone, qty) "
+                     "SELECT deck_id, ?, zone, qty FROM deck_cards WHERE card_id = ? "
+                     "ON CONFLICT(deck_id, card_id, zone) DO UPDATE SET qty = qty + excluded.qty", (new, old))
+        conn.execute("DELETE FROM deck_cards WHERE card_id = ?", (old,))
+        for column in ("legend_id", "champion_id"):
+            conn.execute(f"UPDATE decks SET {column} = ? WHERE {column} = ?", (new, old))
+        conn.execute("DELETE FROM prices WHERE card_id = ?", (old,))
+        conn.execute("DELETE FROM cards WHERE id = ?", (old,))
+
+
 def store(conn: sqlite3.Connection, cards: dict, prices: dict | None) -> int:
     rows = [_card_row(c) for c in cards["cards"] if c.get("id") and c.get("name")]
     conn.executemany(
@@ -210,6 +244,7 @@ def store(conn: sqlite3.Connection, cards: dict, prices: dict | None) -> int:
         "text=excluded.text, set_code=excluded.set_code, set_name=excluded.set_name, num=excluded.num, "
         "tags=excluded.tags, img_url=excluded.img_url, variant=excluded.variant, finishes=excluded.finishes, "
         "orientation=excluded.orientation, tcg_id=excluded.tcg_id, search_name=excluded.search_name", rows)
+    _replace_dotgg_tokens(conn, cards["cards"])
     conn.executemany("INSERT INTO sets (code, name, released) VALUES (?,?,?) ON CONFLICT(code) DO UPDATE SET "
                      "name=excluded.name, released=excluded.released",
                      [(s["id"], s["name"], s.get("released") or "") for s in cards.get("sets", [])])

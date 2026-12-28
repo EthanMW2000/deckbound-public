@@ -231,6 +231,46 @@ def test_dotgg_vault_promo_infers_foil_finish_and_records_foil_copy(client, alic
     assert dict(copy) == {"finish": "foil", "qty": 1}
 
 
+def test_rifthunt_token_replaces_dotgg_row_without_splitting_copies(client, alice):
+    from app import main
+
+    headers, _ = alice
+    dotgg = {"names": DOTGG_NAMES, "data": [
+        _dotgg_row(id="SFD-T02", name="Sand Soldier // Buff", price="0.36"),
+        _dotgg_row(id="RAD-T01b", name="Bird // Buff", set_name="Radiance"),
+    ]}
+    old, new, kept = "dotgg:SFD-T02", "sfd-t02", "dotgg:RAD-T01b"
+
+    def sync(rifthunt):
+        with main.db() as conn:
+            catalog.store(conn, *catalog.merge_dotgg_tokens({"sets": [], "cards": rifthunt}, {"prices": []}, dotgg))
+
+    def add(card_id):
+        assert client.post(f"/api/cards/{card_id}/adjust", json={"delta": 1}, headers=headers).status_code == 200
+
+    sync([])
+    add(old)
+    add(old)
+    add(kept)
+    deck = client.post("/api/decks", json={"name": "Sand"}, headers=headers).json()["id"]
+    with main.db() as conn:
+        conn.execute("INSERT INTO deck_cards VALUES (?, ?, 'side', 2)", (deck, old))
+        # Older servers could hold both rows, with copies and deck entries on each.
+        catalog.store(conn, {"cards": [{"id": "sfd-t02", "name": "Sand Soldier", "supertype": "Token",
+                                        "finishes": ["normal"]}, {"id": old, "name": "Sand Soldier // Buff",
+                                        "supertype": "Token", "finishes": ["normal"]}]}, None)
+        conn.execute("INSERT INTO deck_cards VALUES (?, ?, 'side', 1)", (deck, new))
+    add(new)
+
+    sync([{"id": new, "riftboundId": new, "name": "Sand Soldier", "supertype": "Token", "finishes": ["normal"]}])
+
+    with main.db() as conn:
+        assert not conn.execute("SELECT 1 FROM cards WHERE id = ?", (old,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM prices WHERE card_id = ?", (old,)).fetchone()
+        assert [tuple(r) for r in conn.execute("SELECT card_id, qty FROM copies ORDER BY card_id")] == [(kept, 1), (new, 3)]
+        assert [tuple(r) for r in conn.execute("SELECT card_id, qty FROM deck_cards")] == [(new, 3)]
+
+
 def test_token_battlefield_rejected_in_riftbound_deck_check():
     legend = {"id": "ogn-001", "clean_name": "Jinx, Loose Cannon", "type": "Legend", "supertype": "Champion",
               "domains": ["Fury", "Chaos"], "tags": ["Jinx"]}
