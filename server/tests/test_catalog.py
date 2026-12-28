@@ -266,7 +266,9 @@ def test_rifthunt_token_replaces_dotgg_row_without_splitting_copies(client, alic
 
     with main.db() as conn:
         assert not conn.execute("SELECT 1 FROM cards WHERE id = ?", (old,)).fetchone()
-        assert not conn.execute("SELECT 1 FROM prices WHERE card_id = ?", (old,)).fetchone()
+        # RiftHunt has no quote yet, so DotGG's carries over.
+        assert [tuple(r) for r in conn.execute("SELECT card_id, market FROM prices WHERE card_id IN (?, ?)",
+                                               (old, new))] == [(new, 0.36)]
         assert [tuple(r) for r in conn.execute("SELECT card_id, qty FROM copies ORDER BY card_id")] == [(kept, 1), (new, 3)]
         assert [tuple(r) for r in conn.execute("SELECT card_id, qty FROM deck_cards")] == [(new, 3)]
 

@@ -228,6 +228,7 @@ def _replace_dotgg_tokens(conn: sqlite3.Connection, cards: list[dict]) -> None:
         conn.execute("DELETE FROM deck_cards WHERE card_id = ?", (old,))
         for column in ("legend_id", "champion_id"):
             conn.execute(f"UPDATE decks SET {column} = ? WHERE {column} = ?", (new, old))
+        conn.execute("UPDATE OR IGNORE prices SET card_id = ? WHERE card_id = ?", (new, old))
         conn.execute("DELETE FROM prices WHERE card_id = ?", (old,))
         conn.execute("DELETE FROM cards WHERE id = ?", (old,))
 
