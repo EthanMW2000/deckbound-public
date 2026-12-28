@@ -108,4 +108,20 @@ final class CardScanTests: XCTestCase {
         }
         XCTAssertEqual(added, ["unl-t02g"])
     }
+
+    @MainActor
+    func testSecondOfTwoSharedFaceTokensCountsOnceWhenItsNumberIsLost() async throws {
+        let buff = try makeCard(id: "unl-t02", name: "Bird // Buff")
+        let gold = try makeCard(id: "unl-t02g", name: "Bird // Gold")
+        var added: [String] = []
+        let matcher = ScanMatcher(fetch: { id in [buff, gold].first { $0.id == id } }, search: { _ in [buff, gold] })
+        matcher.onMatch = { added.append($0.id) }
+        let start = Date()
+        for t in stride(from: 0.0, through: 14, by: 0.25) {
+            let number = t < 2 ? ["UNL • T02 • EN"] : t < 3 || t > 12 ? ["UNL • T02g • EN"] : []
+            matcher.see(["TOKEN UNIT", "Bird"] + number, at: start.addingTimeInterval(t))
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertEqual(added, ["unl-t02", "unl-t02g"])
+    }
 }

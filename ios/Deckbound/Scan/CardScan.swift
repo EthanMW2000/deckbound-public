@@ -287,13 +287,14 @@ final class ScanMatcher {
         return hits
     }
 
-    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues one already added that was in
+    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues the last one added, if it was in
     /// view within `debounce` of the name appearing; otherwise the collector number has to pick the token.
     private func match(_ name: String, in results: [Card], text: String, since: Date) -> Card? {
         var hits = self.hits(name, in: results, text: text)
         if Set(hits.map(\.scanKey)).count > 1 {
-            hits = hits.filter { c in lastSeen[c.scanKey].map { since.timeIntervalSince($0) < debounce } ?? false }
-            guard Set(hits.map(\.scanKey)).count == 1 else { return nil }
+            let held = hits.compactMap { c in lastSeen[c.scanKey].map { (key: c.scanKey, at: $0) } }.max { $0.at < $1.at }
+            guard let held, since.timeIntervalSince(held.at) < debounce else { return nil }
+            hits = hits.filter { $0.scanKey == held.key }
         }
         return hits.first { $0.variant == "base" } ?? hits.first
     }
