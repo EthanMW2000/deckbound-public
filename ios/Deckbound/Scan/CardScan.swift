@@ -229,7 +229,7 @@ final class ScanMatcher {
             let since = nameSince[name] ?? now
             nameSince[name] = since
             let cached = byName[name.lowercased()]
-            let hit = cached.flatMap { match(name, in: $0, text: text) }
+            let hit = cached.flatMap { match(name, in: $0, text: text, since: since) }
             if let hit { seen[hit.scanKey] = min(seen[hit.scanKey] ?? since, since) }
             guard now.timeIntervalSince(since) >= nameDelay else { continue }
             if let hit { named.append((hit, name)) } else if cached == nil { resolve(name) }
@@ -287,12 +287,12 @@ final class ScanMatcher {
         return hits
     }
 
-    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues one already added and still
-    /// in view; otherwise the collector number has to pick the token.
-    private func match(_ name: String, in results: [Card], text: String) -> Card? {
+    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues one already added that was in
+    /// view within `debounce` of the name appearing; otherwise the collector number has to pick the token.
+    private func match(_ name: String, in results: [Card], text: String, since: Date) -> Card? {
         var hits = self.hits(name, in: results, text: text)
         if Set(hits.map(\.scanKey)).count > 1 {
-            hits = hits.filter { inViewSince[$0.scanKey] != nil && lastSeen[$0.scanKey] != nil }
+            hits = hits.filter { c in lastSeen[c.scanKey].map { since.timeIntervalSince($0) < debounce } ?? false }
             guard Set(hits.map(\.scanKey)).count == 1 else { return nil }
         }
         return hits.first { $0.variant == "base" } ?? hits.first
