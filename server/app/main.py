@@ -2618,7 +2618,7 @@ def open_sealed_packs(body: SealedOpenIn, c: Caller = Depends(caller)) -> dict:
         if not rows:
             raise HTTPException(404, "No cards found for that game/set to generate sealed packs.")
 
-        base = [r for r in rows if not r["variant"]] or rows
+        base = [r for r in rows if r["variant"] in (None, "", "base") and r["rarity"] != "Promo"] or rows
         set_name = base[0]["set_name"] or base[0]["set_code"]
 
         def _pick(pool: list[sqlite3.Row], n: int, fallback: list[sqlite3.Row], *, unique: bool = True) -> list[sqlite3.Row]:
@@ -2644,7 +2644,7 @@ def open_sealed_packs(body: SealedOpenIn, c: Caller = Depends(caller)) -> dict:
             uncommons = [r for r in non_special if (r["rarity"] or "").lower() == "uncommon"]
             rares = [r for r in non_special if (r["rarity"] or "").lower() == "rare"]
             epics = [r for r in non_special if (r["rarity"] or "").lower() in ("epic", "showcase", "overnumbered")]
-            alts = [r for r in rows if r["variant"]] or rares or non_special
+            alts = [r for r in rows if r["variant"] not in (None, "", "base") and r["rarity"] != "Promo"] or rares or non_special
             runes_bf = [r for r in base if r["type"] in ("Rune", "Battlefield")]
 
             for i in range(body.packs):

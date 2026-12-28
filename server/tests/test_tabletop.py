@@ -876,4 +876,127 @@ def test_sealed_pack_opener(client, alice):
     assert sum(item["qty"] for item in body["pool"]) == 42
 
 
+def test_sealed_riftbound_packs_ignore_promos_and_tokens(client, alice):
+    from app.main import db
 
+    with db() as conn:
+        rows = [(f"{rarity}-{i}", rarity, "Unit", "base", None)
+                for rarity, n in (("Common", 10), ("Uncommon", 5), ("Rare", 5), ("Epic", 2)) for i in range(n)]
+        rows += [(f"alt-{i}", "Common", "Unit", "alternate", None) for i in range(2)]
+        rows += [(f"rune-{i}", "Common", "Rune", "", None) for i in range(6)]
+        rows += [(f"promo-{i}", "Promo", "Rune", "", None) for i in range(6)]
+        rows += [(f"promoalt-{i}", "Promo", "Unit", "alternate", None) for i in range(20)]
+        rows += [(f"token-{i}", "Common", "Unit", "", "Token") for i in range(6)]
+        conn.execute("INSERT INTO sets (code, name, game) VALUES ('TST', 'Test', 'riftbound')")
+        conn.executemany("INSERT INTO cards (id, game, name, clean_name, rarity, type, variant, supertype, set_code) "
+                         "VALUES (?1, 'riftbound', ?1, ?1, ?2, ?3, ?4, ?5, 'TST')", rows)
+
+    packs = result(client.post("/api/sealed/open", json={"game": "riftbound", "set_code": "TST", "packs": 4},
+                               headers=alice[0]))["packs"]
+    for pack in packs:
+        ids = [c["id"].rsplit("-", 1)[0] for c in pack["cards"]]
+        assert ids.count("Common") == 7 and ids.count("Uncommon") == 3
+        assert ids.count("Rare") + ids.count("Epic") == 2
+        assert ids.count("alt") == 1 and ids.count("rune") == 1
+
+
+def guided_state(game, **fields):
+    zones = {z: [] for z in ("hand", "deck", "board", "runes", "rune_deck", "trash", "library", "battlefield", "graveyard")}
+    return {
+        "id": "t", "version": 1, "status": "started", "game": game, "rules_mode": "guided", "host_id": "u1", "stack": [],
+        "battlefields": [{"id": "bf-1", "cards": [], "controller_seat": 1}, {"id": "bf-2", "cards": [], "controller_seat": 2}],
+        "turn": {"active_seat": 1, "number": 1, "phase": "main"},
+        "seats": [{"seat": n, "user_id": f"u{n}", "display_name": f"P{n}", "life": 0, "counters": {},
+                   "zones": json.loads(json.dumps(zones))} for n in (1, 2)],
+        **fields,
+    }
+
+
+def entry(iid, **card):
+    return {"instance_id": iid, "tapped": False, "counters": {}, "revealed": False, "owner_seat": 1,
+            "card": {"id": iid, "name": iid, "type": "Unit", **card}}
+
+
+@pytest.fixture
+def play(client, monkeypatch):
+    from app import tabletop as tt
+
+    monkeypatch.setattr(tt, "append", lambda conn, table_id, state, event: tt.apply_event(state, event))
+    return lambda state, user, **action: tt.play(None, state, user, action)
+
+
+def rejected(play, state, user, **action):
+    from fastapi import HTTPException
+
+    before = json.dumps(state)
+    with pytest.raises(HTTPException) as err:
+        play(state, user, **action)
+    assert err.value.status_code == 409 and json.dumps(state) == before
+    return err.value.detail
+
+
+def test_guided_hides_cards_only_at_a_controlled_battlefield(play):
+    state = guided_state("riftbound")
+    state["seats"][0]["zones"]["hand"] = [entry("a")]
+    move = {"type": "move", "from_zone": "hand", "card_id": "a", "position": "bottom", "face_down": True}
+    for zone in ("board", "bf:bf-2"):
+        rejected(play, state, "u1", to_zone=zone, **move)
+    play(state, "u1", to_zone="bf:bf-1", **move)
+    assert state["battlefields"][0]["cards"][0]["face_down"] is True
+
+    drag = {"type": "move", "from_zone": "bf:bf-1", "card_id": "a", "position": "bottom", "face_down": None}
+    for zone in ("board", "bf:bf-2"):
+        rejected(play, state, "u1", to_zone=zone, **drag)
+    play(state, "u1", to_zone="board", **{**drag, "face_down": False})
+    assert "face_down" not in state["seats"][0]["zones"]["board"][0]
+
+    state = guided_state("riftbound", rules_mode="freeform")
+    state["seats"][0]["zones"]["hand"] = [entry("a")]
+    play(state, "u1", to_zone="board", **move)
+    assert state["seats"][0]["zones"]["board"][0]["face_down"] is True
+
+
+def test_guided_focus_passes_in_order(play):
+    state = guided_state("riftbound")
+    play(state, "u1", type="set_showdown", active=True, battlefield_id="bf-1")
+    rejected(play, state, "u2", type="pass_focus")
+    play(state, "u1", type="pass_focus")
+    assert state["turn"]["showdown"] is True and state["turn"]["focus_seat"] == 2
+    play(state, "u2", type="pass_focus")
+    assert state["turn"]["showdown"] is False
+
+
+def test_guided_stack_resolves_from_the_top(play):
+    state = guided_state("magic")
+    state["seats"][0]["zones"]["hand"] = [entry("a"), entry("b")]
+    for card in ("a", "b"):
+        play(state, "u1", type="push_stack", from_zone="hand", card_id=card, label=None, target_ref=None)
+    low, top = (i["id"] for i in state["stack"])
+    rejected(play, state, "u1", type="resolve_stack", stack_id=low, to_zone=None)
+    play(state, "u1", type="counter_stack", stack_id=low, countered=True)
+    play(state, "u1", type="resolve_stack", stack_id=low, to_zone=None)
+    assert [i["id"] for i in state["stack"]] == [top]
+    play(state, "u1", type="resolve_stack", stack_id=top, to_zone=None)
+    zones = state["seats"][0]["zones"]
+    assert [len(zones[z]) for z in ("graveyard", "battlefield")] == [1, 1]
+
+
+def test_guided_auto_pay_only_recycles_matching_runes(play):
+    state = guided_state("riftbound")
+    zones = state["seats"][0]["zones"]
+    zones["runes"] = [entry("m1", domains=["Mind"]), entry("m2", domains=["Mind"])]
+    pay = {"type": "auto_pay_runes", "energy": 2, "power": 1}
+    assert "Order" in rejected(play, state, "u1", domains=["Order"], **pay)
+    play(state, "u1", domains=["Order", "Mind"], **pay)
+    assert [r["card"]["domains"] for r in zones["rune_deck"]] == [["Mind"]]
+    assert [r["tapped"] for r in zones["runes"]] == [True]
+
+
+def test_saved_events_that_break_newer_guided_rules_still_load(client):
+    from app import tabletop as tt
+
+    state = guided_state("riftbound")
+    state["seats"][0]["zones"]["hand"] = [entry("a")]
+    action = {"type": "move", "from_zone": "hand", "to_zone": "board", "card_id": "a", "position": "bottom", "face_down": True}
+    tt.apply_event(state, {"type": "played", "user_id": "u1", "action": action, "order": None})
+    assert state["seats"][0]["zones"]["board"][0]["face_down"] is True
