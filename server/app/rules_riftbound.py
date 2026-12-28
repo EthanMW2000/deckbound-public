@@ -95,6 +95,8 @@ def check(legend: dict | None, champion: dict | None, entries: list[tuple[dict, 
     for card, _ in bfs:
         if card["type"] != "Battlefield":
             bad(f"{card['clean_name']} isn't a battlefield.", card)
+        elif card["supertype"] == "Token":
+            bad(f"{card['clean_name']} is a token and can't be a starting battlefield.", card)
     if sigs > MAX_SIGNATURES:
         bad(f"{sigs} Signature cards; the limit is {MAX_SIGNATURES}.")
     seen: set[str] = set()

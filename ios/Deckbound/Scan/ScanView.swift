@@ -84,10 +84,16 @@ struct ScanView: View {
                 .padding(.vertical, 8)
                 .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 12))
                 if !model.added.isEmpty || model.error != nil {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(model.added.suffix(4).reversed()) { a in
-                            Text("+\(a.qty) \(a.name)").font(a.id == model.added.last?.id ? .headline : .subheadline)
-                                .foregroundStyle(a.id == model.added.last?.id ? .primary : .secondary)
+                            let isLatest = a.id == model.added.last?.id
+                            VStack(alignment: .leading, spacing: isLatest ? 4 : 2) {
+                                Text("+\(a.qty) \(a.name)")
+                                    .font(isLatest ? .headline : .subheadline)
+                                    .foregroundStyle(isLatest ? .primary : .secondary)
+                                    .lineLimit(1)
+                                ScanPriceRow(added: a, prominent: isLatest)
+                            }
                         }
                         if let error = model.error { Text(error).font(.caption).foregroundStyle(.red) }
                         if !model.added.isEmpty {
@@ -106,9 +112,72 @@ struct ScanView: View {
     }
 }
 
+private struct ScanPriceRow: View {
+    let added: ScanModel.Added
+    let prominent: Bool
+
+    var body: some View {
+        if prominent {
+            HStack(spacing: 8) {
+                pricePill(label: "Non-foil", value: added.price, id: "scan-price-nonfoil")
+                pricePill(label: "Foil", value: added.priceFoil, id: "scan-price-foil")
+                if let etched = added.priceEtched {
+                    pricePill(label: "Etched", value: etched, id: "scan-price-etched")
+                }
+            }
+        } else {
+            Text(added.priceSummary)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    private func pricePill(label: String, value: Double?, id: String) -> some View {
+        let isHit = (value ?? 0) >= 10
+        return HStack(spacing: 4) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(isHit ? Theme.accent2 : .secondary)
+            Text(money(value))
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(isHit ? Theme.accent2 : .primary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(
+            isHit ? Theme.accent.opacity(0.22) : Color.primary.opacity(0.08),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().strokeBorder(isHit ? Theme.accent.opacity(0.65) : Color.clear, lineWidth: 1)
+        )
+        .accessibilityIdentifier(id)
+    }
+}
+
 @MainActor @Observable
 final class ScanModel {
-    struct Added: Identifiable { let id = UUID(); let copyId: String; let name: String; let qty: Int }
+    struct Added: Identifiable {
+        let id = UUID()
+        let copyId: String
+        let name: String
+        let qty: Int
+        let price: Double?
+        let priceFoil: Double?
+        let priceEtched: Double?
+
+        var priceSummary: String {
+            var parts = [
+                "Non-foil \(money(price))",
+                "Foil \(money(priceFoil))",
+            ]
+            if let priceEtched {
+                parts.append("Etched \(money(priceEtched))")
+            }
+            return parts.joined(separator: " · ")
+        }
+    }
 
     var added: [Added] = []
     var count = 0
@@ -132,7 +201,7 @@ final class ScanModel {
                 return nil
             }
         },
-        search: { name in try await API.shared.get("cards", query: ["q": name, "limit": "5"]) },
+        search: { name in try await API.shared.get("cards", query: ["q": name, "limit": "40"]) },
         setTotal: { set in
             // Promos (tcg:…) and runes/tokens (unl-r01, unl-t01) sort first; the total is on numbered ids like unl-001-219.
             let cards: [Card] = try await API.shared.get("cards", query: ["set": set, "limit": "60"])
@@ -177,7 +246,14 @@ final class ScanModel {
         let body = CopyIn(cardId: card.id, finish: finish, deckId: nil, qty: qty)
         do {
             let copy: Copy = try await API.shared.post("copies", body)
-            added.append(Added(copyId: copy.id, name: card.name, qty: qty))
+            added.append(Added(
+                copyId: copy.id,
+                name: card.name,
+                qty: qty,
+                price: card.price,
+                priceFoil: card.priceFoil,
+                priceEtched: card.priceEtched
+            ))
             count += qty
             error = nil
             UINotificationFeedbackGenerator().notificationOccurred(.success)

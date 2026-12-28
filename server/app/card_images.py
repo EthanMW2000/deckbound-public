@@ -13,7 +13,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .catalog import USER_AGENT
 
-ALLOWED_HOSTS = {"cmsassets.rgpub.io", "rifthunt.com", "tcgplayer-cdn.tcgplayer.com",
+ALLOWED_HOSTS = {"cmsassets.rgpub.io", "rifthunt.com", "static.dotgg.gg", "tcgplayer-cdn.tcgplayer.com",
                  "cards.scryfall.io", "c1.scryfall.com"}
 MEDIA_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 MAX_BYTES = 8 * 1024 * 1024

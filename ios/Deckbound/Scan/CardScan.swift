@@ -1,10 +1,11 @@
 import Foundation
 
 /// The collector line printed at the bottom of a Riftbound card, e.g. "OGN • 202/298" or "UNL • 116a/219 • EN".
-/// Runes print a code instead of a number/total: "RAD • R01 • EN" is `rad-r01`, its alternate art `rad-r01a`.
+/// Runes and tokens print a code instead of a number/total: "RAD • R01 • EN" is `rad-r01` (alt art `rad-r01a`),
+/// and "UNL • T02 • EN" / "RAD • T01b • EN" resolve to `unl-t02` / `dotgg:RAD-T01b`.
 /// Foil glare often hides part of the line, so "OGN 259" (no total) and "259/298" (no set) are kept as partial reads.
 struct CollectorNumber: Hashable {
-    enum Kind: Hashable { case full, rune, noTotal, noSet }
+    enum Kind: Hashable { case full, rune, token, noTotal, noSet }
     var set: String
     let number: Int
     let suffix: String
@@ -15,7 +16,9 @@ struct CollectorNumber: Hashable {
     private static let pattern = try! NSRegularExpression(
         pattern: #"\b([A-Z]{3})\s*[•·∙*.,:\-]?\s*([0-9OIl]{3})([a-zA-Z*]?)\s*/\s*([0-9OIl]{2,3})\b"#)
     private static let runePattern = try! NSRegularExpression(
-        pattern: #"\b([A-Z]{3})\s*[•·∙*.,:\-]?\s*R([0-9OIl]{2})([a-z]?)\b"#)
+        pattern: #"\b([A-Z]{3})\s*[•·∙*.,:\-]?\s*R([0-9OIl]{2})([a-zA-Z]?)\b"#)
+    private static let tokenPattern = try! NSRegularExpression(
+        pattern: #"\b([A-Z]{3})\s*[•·∙*.,:\-]?\s*T([0-9OIl]{1,3})([a-zA-Z]?)(?:\s*/\s*[0-9OIl]{1,3})?\b"#)
     private static let noTotalPattern = try! NSRegularExpression(
         pattern: #"\b([A-Z]{3})\s*[•·∙*.,:\-]?\s*([0-9]{3})([a-z*]?)(?![0-9A-Za-z])(?!\s*/\s*[0-9OIl])"#)
     private static let noSetPattern = try! NSRegularExpression(
@@ -34,9 +37,14 @@ struct CollectorNumber: Hashable {
         let runes: [CollectorNumber] = runePattern.matches(in: text, range: range).compactMap { m in
             let g = groups(m)
             guard let number = Int(digits(g(2))), number > 0 else { return nil }
-            return CollectorNumber(set: g(1), number: number, suffix: g(3), total: nil, kind: .rune)
+            return CollectorNumber(set: g(1), number: number, suffix: g(3).lowercased(), total: nil, kind: .rune)
         }
-        guard full.isEmpty, runes.isEmpty else { return full + runes }
+        let tokens: [CollectorNumber] = tokenPattern.matches(in: text, range: range).compactMap { m in
+            let g = groups(m)
+            guard let number = Int(digits(g(2))), number > 0 else { return nil }
+            return CollectorNumber(set: g(1), number: number, suffix: g(3).lowercased(), total: nil, kind: .token)
+        }
+        guard full.isEmpty, runes.isEmpty, tokens.isEmpty else { return full + runes + tokens }
         let noTotal: [CollectorNumber] = noTotalPattern.matches(in: text, range: range).compactMap { m in
             let g = groups(m)
             guard let number = Int(g(2)), number > 0 else { return nil }
@@ -61,6 +69,11 @@ struct CollectorNumber: Hashable {
         case .rune:
             let base = "\(set.lowercased())-r\(String(format: "%02d", number))"
             return (suffix.isEmpty ? [] : [base + suffix]) + [base]
+        case .token:
+            let num = String(format: "%02d", number)
+            let base = "\(set.lowercased())-t\(num)"
+            let dotgg = "dotgg:\(set.uppercased())-T\(num)"
+            return (suffix.isEmpty ? [] : [base + suffix, dotgg + suffix]) + [base, dotgg]
         case .full:
             guard let total else { return [] }
             let head = "\(set.lowercased())-\(String(format: "%03d", number))"
@@ -102,6 +115,15 @@ func nameCandidates(_ lines: [String]) -> [String] {
         && wordy(clean[i + 1]) && mixed(clean[i + 1]) {
         out.append("\(clean[i]), \(clean[i + 1])")
     }
+    // Token cards often print their name in all caps ("TOKEN UNIT" + "RECRUIT" / "SPRITE" / "BIRD").
+    if lines.contains(where: { $0.uppercased().contains("TOKEN") }) {
+        for l in clean where wordy(l) && !l.contains(where: \.isLowercase) {
+            let words = l.split(whereSeparator: \.isWhitespace).map { $0.uppercased() }
+            if !words.isEmpty && !words.allSatisfy({ cardTypeWords.contains($0) }) {
+                out.append(l)
+            }
+        }
+    }
     var seen = Set<String>()
     return out.filter { seen.insert($0.lowercased()).inserted }.prefix(12).map { $0 }
 }
@@ -113,10 +135,23 @@ extension Card {
     var scanKey: String { cleanName.lowercased() }
     /// "Yasuo" of "Yasuo, Unforgiven"; the whole name when there's no title.
     var scanHead: String { cleanName.components(separatedBy: ",").first ?? cleanName }
+    /// Individual face names with parenthetical disambiguators stripped:
+    /// "Recruit (DE)" → ["Recruit"], "Bird // Bomb" → ["Bird", "Bomb"].
+    var scanFaceNames: [String] {
+        cleanName
+            .components(separatedBy: "//")
+            .map {
+                $0.replacingOccurrences(of: #"\s*\([^)]*\)"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            .filter { !$0.isEmpty }
+    }
     /// Whether the frame text (see `letters`) shows this card's name: the champion and, when there is one, the title,
     /// so "Darius" alone can't vouch for a misread number belonging to another Darius.
     func named(in text: String) -> Bool {
-        cleanName.components(separatedBy: ",").allSatisfy { text.contains(letters($0)) }
+        scanFaceNames.contains { face in
+            face.components(separatedBy: ",").allSatisfy { text.contains(letters($0)) }
+        }
     }
 }
 
@@ -194,7 +229,7 @@ final class ScanMatcher {
             let since = nameSince[name] ?? now
             nameSince[name] = since
             let cached = byName[name.lowercased()]
-            let hit = cached.flatMap { match(name, in: $0, text: text) }
+            let hit = cached.flatMap { match(name, in: $0, text: text, since: since) }
             if let hit { seen[hit.scanKey] = min(seen[hit.scanKey] ?? since, since) }
             guard now.timeIntervalSince(since) >= nameDelay else { continue }
             if let hit { named.append((hit, name)) } else if cached == nil { resolve(name) }
@@ -204,7 +239,7 @@ final class ScanMatcher {
         // One card per frame: the one already in view if it's still named, else the most specific read.
         let byDetail = named.sorted { ($0.name.contains(",") ? 1 : 0, $0.name.count) > ($1.name.contains(",") ? 1 : 0, $1.name.count) }
         // A number card without its name in view is only trusted once no name in frame could still name a card.
-        let nameOpen = names.contains { name in byName[name.lowercased()].map { match(name, in: $0, text: text) != nil } ?? true }
+        let nameOpen = names.contains { name in byName[name.lowercased()].map { !hits(name, in: $0, text: text).isEmpty } ?? true }
         let unnamed = nameOpen ? [] : numbered.filter { c in !confirmed.contains { $0.id == c.id } && c.id != verified }
         let top = confirmed + byDetail.map(\.card)
         // A held card whose number is still read stays chosen until a name match names another card.
@@ -239,15 +274,27 @@ final class ScanMatcher {
 
     /// Search results matching a read name: the exact clean name, or the title alone ("Unforgiven") when the
     /// champion ("Yasuo") is also somewhere in the frame, which covers glare-mangled reads like "YYASUO".
-    private func match(_ name: String, in results: [Card], text: String) -> Card? {
+    private func hits(_ name: String, in results: [Card], text: String) -> [Card] {
         let want = letters(name)
-        var hits = results.filter { letters($0.cleanName) == want }
+        var hits = results.filter { $0.scanFaceNames.contains { letters($0) == want } }
         if hits.isEmpty, !name.contains(",") {
             hits = results.filter {
                 $0.cleanName.contains(",") && letters(String($0.cleanName.drop { $0 != "," })) == want
                     && text.contains(letters($0.scanHead))
             }
-            guard Set(hits.map(\.scanKey)).count == 1 else { return nil }
+            guard Set(hits.map(\.scanKey)).count == 1 else { return [] }
+        }
+        return hits
+    }
+
+    /// The card a read name identifies. "Bird" is a face of several tokens, so it only continues the last one added, if it was in
+    /// view within `debounce` of the name appearing; otherwise the collector number has to pick the token.
+    private func match(_ name: String, in results: [Card], text: String, since: Date) -> Card? {
+        var hits = self.hits(name, in: results, text: text)
+        if Set(hits.map(\.scanKey)).count > 1 {
+            let held = hits.compactMap { c in lastSeen[c.scanKey].map { (key: c.scanKey, at: $0) } }.max { $0.at < $1.at }
+            guard let held, since.timeIntervalSince(held.at) < debounce else { return nil }
+            hits = hits.filter { $0.scanKey == held.key }
         }
         return hits.first { $0.variant == "base" } ?? hits.first
     }
@@ -256,7 +303,7 @@ final class ScanMatcher {
     private func complete(_ n: CollectorNumber) -> CollectorNumber? {
         var n = n
         switch n.kind {
-        case .full, .rune: return n
+        case .full, .rune, .token: return n
         case .noTotal:
             guard let total = totals[n.set] else {
                 if !noTotals.contains(n.set) { resolveTotal(n.set) }
