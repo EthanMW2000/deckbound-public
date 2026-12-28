@@ -51,12 +51,12 @@ docker compose exec deckbound rm /data/backup.db
 
 Store the copy on another machine. It contains password hashes and private collections.
 
-**Restore** (replaces everything currently in Deckbound):
+**Restore** (replaces everything currently in Deckbound; use your backup's file name):
 
 ```sh
 docker compose stop
-docker compose run --rm deckbound sh -c 'rm -f /data/deckbound.db*'
-docker compose cp ./deckbound-2026-01-31.db deckbound:/data/deckbound.db
+docker compose cp ./deckbound-2026-01-31.db deckbound:/data/restore.db
+docker compose run --rm deckbound sh -c 'test -s /data/restore.db && rm -f /data/deckbound.db* && mv /data/restore.db /data/deckbound.db'
 docker compose start
 ```
 
