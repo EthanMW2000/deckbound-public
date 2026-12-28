@@ -35,6 +35,43 @@ proxy IP/subnet.
 
 Run a single Uvicorn worker for tabletop WebSocket broadcasts; no external broker is required.
 
+## Backups and updates
+
+Accounts, collections, decks, and tables all live in one SQLite file, `/data/deckbound.db`, in the `deckbound-data`
+Docker volume. Card images beside it are downloaded again when missing, so only the database needs backing up. Keep a
+copy of your `.env` too.
+
+**Back up** (safe while Deckbound is running):
+
+```sh
+docker compose exec deckbound python -c "import sqlite3; sqlite3.connect('/data/deckbound.db').execute('VACUUM INTO \'/data/backup.db\'')"
+docker compose cp deckbound:/data/backup.db "./deckbound-$(date +%F).db"
+docker compose exec deckbound rm /data/backup.db
+```
+
+Store the copy on another machine. It contains password hashes and private collections.
+
+**Restore** (replaces everything currently in Deckbound):
+
+```sh
+docker compose stop
+docker compose run --rm deckbound sh -c 'rm -f /data/deckbound.db*'
+docker compose cp ./deckbound-2026-01-31.db deckbound:/data/deckbound.db
+docker compose start
+```
+
+**Update:** back up first, then:
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+Database changes apply automatically on startup. To go back to an older version, check out the previous commit, rebuild,
+and restore the backup you took before updating.
+
+> `docker compose down -v` deletes the volume and all of your data. Plain `docker compose down` keeps it.
+
 ## Feature toggles
 
 Server features can be turned on or off via environment variables (truthy: `1`, `true`, `yes`, `on`; falsy: `0`,
@@ -116,6 +153,11 @@ cd ios && xcodegen generate && open Deckbound.xcodeproj
 In the app (or an existing Deckbound TestFlight build), enter your server's HTTPS API URL (for example,
 `https://deckbound.example.com/api`). There is no hardcoded default server in this repository. For building to a
 physical device or distribution, configure your own bundle identifier and signing team in Xcode.
+
+## License
+
+The code is available under the [MIT License](LICENSE). Card images, names, and text belong to their owners and are not
+covered by it.
 
 ## Legal Jibber Jabber
 
